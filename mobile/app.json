@@ -1,0 +1,13 @@
+{
+  "expo": {
+    "name": "ShiftShield",
+    "slug": "shiftshield",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "light",
+    "android": {
+      "package": "com.shiftshield.app"
+    },
+    "plugins": []
+  }
+}
