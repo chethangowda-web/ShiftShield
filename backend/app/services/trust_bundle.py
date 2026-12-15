@@ -2,6 +2,9 @@
 
 from datetime import datetime, timezone
 from decimal import Decimal
+from hashlib import sha256
+
+from fastapi import HTTPException
 import uuid
 
 from sqlalchemy import select
@@ -22,6 +25,7 @@ from app.schemas.safety import (
     GrievanceCreateRequest,
     GrievanceTicketOut,
 )
+from app.schemas.settlements import Draft
 from app.services.audit import record_audit_event
 from app.services.financial_engine import (
     EarningRecordInput,
@@ -113,6 +117,64 @@ def file_grievance_ticket(
     )
 
 
+def settlement_draft_open(db, worker_id, ticket_id):
+    if not ticket_id:
+        return False
+    return db.scalar(select(AuditEvent.id).where(
+        AuditEvent.worker_id == worker_id, AuditEvent.resource_type == "grievance",
+        AuditEvent.resource_id == ticket_id, AuditEvent.event_type == "grievance_resolved",
+    ).limit(1)) is None
+
+
+def preview_settlement_draft(settlement):
+    if Decimal(settlement.difference) == 0 or settlement.status == "reversed":
+        raise HTTPException(409, "This settlement has no open payment difference for review")
+    subject = "Request to review a platform settlement"
+    timing = (
+        f"The due date has passed by {settlement.days_past_due} calendar day(s)."
+        if settlement.days_past_due else "The due date has not passed."
+    )
+    description = (
+        f"The recorded settlement expects INR {settlement.expected} by {settlement.due_date.isoformat()}. "
+        f"As of {settlement.as_of_date.isoformat()}, the linked receipts total INR {settlement.received} "
+        f"and linked reversals total INR {settlement.reversed_amount}. "
+        f"The difference (expected less net received) is INR {settlement.difference}. {timing} "
+        "Please confirm the payout schedule and explain any documented adjustments."
+    )
+    draft = Draft(settlement_id=settlement.id, snapshot="", subject=subject, description=description,
+        next_authorized_contact="Open Payouts or Payments Help in your platform's official worker app.",
+        earning_id=settlement.earning_id, receipt_ids=[item.transaction_id for item in settlement.receipts],
+        reversal_ids=[item.transaction_id for item in settlement.reversals])
+    # Include the exact payment allocation and terms revision in the preview.
+    draft.snapshot = sha256(settlement.model_dump_json(exclude={"history"}).encode()).hexdigest()
+    return draft
+
+
+def save_settlement_draft(db, worker, settlement, draft, payload, difference):
+    if not payload.confirmed:
+        raise HTTPException(422, "Confirm the complaint draft")
+    if settlement_draft_open(db, worker.id, settlement.grievance_id):
+        raise HTTPException(409, "Resolve the existing draft before saving another")
+    if payload.snapshot != draft.snapshot:
+        raise HTTPException(409, "Review the updated complaint draft")
+    ticket = "GRV-" + uuid.uuid4().hex.upper()
+    settlement.grievance_id = ticket
+    settlement.version += 1
+    record_audit_event(db, worker_id=worker.id, actor_type="worker", resource_type="grievance",
+        resource_id=ticket, event_type="grievance_filed", event_metadata={
+            "ticket_id": ticket, "category": "payout_delay", "subject": draft.subject,
+            "description": draft.description, "disputed_amount": str(abs(Decimal(difference))),
+            "status": "saved_draft", "sla_window": "Check the platform's published response times",
+            "settlement_id": str(settlement.id), "next_authorized_contact": draft.next_authorized_contact,
+            "next_steps": [draft.next_authorized_contact, "Review your evidence before sharing it yourself."],
+            "evidence": {"earning_id": str(draft.earning_id),
+                         "receipt_ids": [str(item) for item in draft.receipt_ids],
+                         "reversal_ids": [str(item) for item in draft.reversal_ids]},
+        })
+    db.flush()
+    return ticket
+
+
 def list_grievance_tickets(db: Session, *, worker_id: uuid.UUID) -> list[GrievanceTicketOut]:
     """Return all grievance tickets for the worker with current resolved/open status."""
     events = db.scalars(
@@ -144,6 +206,9 @@ def list_grievance_tickets(db: Session, *, worker_id: uuid.UUID) -> list[Grievan
                 sla_window=str(meta.get("sla_window", "48 hours")),
                 next_steps=list(meta.get("next_steps") or []),
                 created_at=ev.created_at,
+                settlement_id=meta.get("settlement_id"),
+                next_authorized_contact=meta.get("next_authorized_contact"),
+                settlement_evidence=meta.get("evidence") if meta.get("settlement_id") else None,
             )
         elif ev.event_type == "grievance_resolved" and tid in tickets:
             tickets[tid].status = "resolved"
@@ -158,6 +223,9 @@ def resolve_grievance_ticket(
     ticket_id: str,
 ) -> GrievanceTicketOut | None:
     """Mark a worker-owned grievance ticket resolved via an audit event."""
+    from app.services.reconciliation import serialize
+
+    serialize(db, worker.id)
     existing = list_grievance_tickets(db, worker_id=worker.id)
     target = next((t for t in existing if t.ticket_id == ticket_id), None)
     if target is None:

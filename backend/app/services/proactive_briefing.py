@@ -22,7 +22,7 @@ class BriefingSchedulerManager:
         self._scheduler: BackgroundScheduler | None = None
         self.last_run_at: datetime | None = None
 
-    def start(self, job_fn) -> None:
+    def start(self, job_fn, ingestion_fn=None) -> None:
         if self._scheduler is not None and self._scheduler.running:
             return
         self._scheduler = BackgroundScheduler(timezone="UTC")
@@ -33,6 +33,9 @@ class BriefingSchedulerManager:
             id="shiftshield_hourly_briefing_check",
             replace_existing=True,
         )
+        if ingestion_fn:
+            self._scheduler.add_job(ingestion_fn, "interval", seconds=1, id="inbox",
+                                    max_instances=1, coalesce=True)
         self._scheduler.start()
 
     def stop(self) -> None:

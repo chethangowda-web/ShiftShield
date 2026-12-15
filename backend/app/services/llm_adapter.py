@@ -52,13 +52,15 @@ def call_llm_json(
                 )
             url = (
                 "https://generativelanguage.googleapis.com/v1beta/models/"
-                f"gemini-2.5-flash:generateContent?key={settings.gemini_api_key}"
+                "gemini-2.5-flash:generateContent"
             )
             payload = {
                 "contents": [{"parts": parts}],
                 "generationConfig": {"responseMimeType": "application/json", "temperature": 0.1},
             }
-            resp = httpx.post(url, json=payload, timeout=15.0)
+            resp = httpx.post(
+                url, headers={"x-goog-api-key": settings.gemini_api_key}, json=payload, timeout=15.0
+            )
             resp.raise_for_status()
             data = resp.json()
             text = data["candidates"][0]["content"]["parts"][0]["text"]

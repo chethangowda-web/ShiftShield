@@ -17,12 +17,32 @@ from app.main import create_app
 def _isolate_settings_from_local_dotenv(monkeypatch):
     """Prevent local developer .env keys from triggering live network calls during pytest."""
     monkeypatch.setitem(Settings.model_config, "env_file", None)
+    monkeypatch.setenv("APP_ENV", "test")
+    monkeypatch.setenv("DEMO_ENABLED", "true")
+    monkeypatch.delenv("DATABASE_URL", raising=False)
     for var in (
+        "AUTH_SECRET_KEY",
+        "AUTH_TOKEN_TTL_SECONDS",
+        "AUTH0_ISSUER",
+        "AUTH0_AUDIENCE",
+        "CORS_ORIGINS",
+        "REQUESTS_PER_MINUTE",
+        "LOGIN_REQUESTS_PER_MINUTE",
         "LLM_PROVIDER",
         "GEMINI_API_KEY",
         "OPENAI_API_KEY",
         "SPEECH_PROVIDER",
         "SARVAM_API_KEY",
+        "GMAIL_ENABLED",
+        "GMAIL_PROVIDER_APPROVED",
+        "GMAIL_WORKER_ID",
+        "GMAIL_TEST_ACCOUNT",
+        "GMAIL_SENDER",
+        "GMAIL_LABEL_ID",
+        "GMAIL_CLIENT_ID",
+        "GMAIL_CLIENT_SECRET",
+        "GMAIL_REDIRECT_URI",
+        "GMAIL_TOKEN_KEY",
     ):
         monkeypatch.delenv(var, raising=False)
     get_settings.cache_clear()

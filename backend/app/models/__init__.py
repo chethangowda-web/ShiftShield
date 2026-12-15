@@ -12,9 +12,27 @@ from app.models.tables import (
     ScenarioRun,
     Worker,
     WorkerCategory,
+    WorkerIdentity,
+    WorkerSession,
+)
+from app.models.ledger import (
+    CanonicalTransaction,
+    DataConnection,
+    FinancialEvidence,
+    IngestionJob,
+    LedgerOperation,
+    LedgerProjection,
+    TransactionCandidate,
 )
 
 __all__ = [
+    "CanonicalTransaction",
+    "DataConnection",
+    "FinancialEvidence",
+    "IngestionJob",
+    "LedgerOperation",
+    "LedgerProjection",
+    "TransactionCandidate",
     "AuditEvent",
     "ConsentRecord",
     "Earning",
@@ -26,4 +44,6 @@ __all__ = [
     "ScenarioRun",
     "Worker",
     "WorkerCategory",
+    "WorkerIdentity",
+    "WorkerSession",
 ]

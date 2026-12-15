@@ -15,7 +15,7 @@ def build_engine(database_url: str):
     """Create a SQLAlchemy engine configured for PostgreSQL or SQLite."""
     is_sqlite = database_url.startswith("sqlite")
     connect_args = {"check_same_thread": False} if is_sqlite else {}
-    engine = create_engine(database_url, future=True, connect_args=connect_args)
+    engine = create_engine(database_url, future=True, connect_args=connect_args, hide_parameters=True)
 
     if is_sqlite:
         @event.listens_for(engine, "connect")

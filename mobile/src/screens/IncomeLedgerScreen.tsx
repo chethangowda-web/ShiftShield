@@ -6,9 +6,19 @@ import {
   Share,
   StyleSheet,
   Text,
+  TextInput,
   View,
 } from "react-native";
 import * as DocumentPicker from "expo-document-picker";
+import { documentTypes } from "../ingestion/documentShare";
+import type { SharedDocument } from "../ingestion/SelectedSmsShare";
+import { InboxPanel } from "./InboxPanel";
+import { LedgerEvidence } from "./LedgerEvidence";
+import { ActivityDrilldown } from "./RecordedActivity";
+import { SettlementPanel } from "./SettlementPanel";
+import { ProfitabilityPanel } from "./ProfitabilityPanel";
+import type { ActivityFilter } from "../types/api";
+import type { AlertResult } from "../ingestion/bankAlerts";
 
 import {
   AnimatedEntrance,
@@ -26,8 +36,13 @@ import { getStrings } from "../i18n/translations";
 import { colors, formatInr, radii, spacing } from "../theme/tokens";
 import {
   CsvImportCommitResponse,
+  ConsentRecord,
+  InboxSelection,
   CsvImportPreviewResponse,
   DocumentExtractionResponse,
+  DocumentExtractionRequest,
+  DocumentFile,
+  DocumentType,
   Earning,
   Expense,
   ExpenseType,
@@ -41,12 +56,20 @@ import {
 } from "../types/api";
 
 interface Props {
+  inboxToken: string;
+  activitySelection?: ActivityFilter;
+  sharedDocument: SharedDocument | null;
+  clearSharedDocument: () => void;
+  sharedSms: AlertResult | null;
+  clearSharedSms: () => void;
+  consents: ConsentRecord[];
+  onInboxPosted: () => Promise<void>;
   sources: IncomeSource[];
   earnings: Earning[];
   expenses: Expense[];
   trends?: FinancialTrendsResponse | null;
   summary?: NetEarningsSummary | null;
-  initialSubTab?: "log" | "scan" | "csv" | "history";
+  initialSubTab?: "log" | "scan" | "csv" | "history" | "inbox";
   focusSection?: "earning" | "expense";
   language?: string;
   onAddSource: (payload: { source_name: string; work_category: WorkCategory }) => Promise<void>;
@@ -62,14 +85,7 @@ interface Props {
   }) => Promise<void>;
   onPreviewCsv: (sourceId: string, csvContent: string) => Promise<CsvImportPreviewResponse>;
   onCommitCsv: (sourceId: string, csvContent: string) => Promise<CsvImportCommitResponse>;
-  onExtractDocument: (payload: {
-    documentType: "receipt" | "earnings_screenshot";
-    documentText?: string;
-    fileUri?: string;
-    fileName?: string;
-    mimeType?: string;
-    webFile?: Blob;
-  }) => Promise<DocumentExtractionResponse>;
+  onExtractDocument: (payload: DocumentExtractionRequest) => Promise<DocumentExtractionResponse>;
   onConfirmExtracted: (
     earnings: ProposedEarningEntry[],
     expenses: ProposedExpenseEntry[]
@@ -91,6 +107,8 @@ const SAMPLE_CSV =
   "2026-12-12,760.00,50.00,20.00,38.00,QB-CSV-202,Lunch peak shift";
 
 export function IncomeLedgerScreen({
+  inboxToken, activitySelection, consents, onInboxPosted,
+  sharedDocument, clearSharedDocument, sharedSms, clearSharedSms,
   sources,
   earnings,
   expenses,
@@ -108,9 +126,10 @@ export function IncomeLedgerScreen({
   onConfirmExtracted,
   onExportSummary,
 }: Props) {
-  const [subTab, setSubTab] = useState<"log" | "scan" | "csv" | "history">(initialSubTab);
+  const [subTab, setSubTab] = useState<"log" | "scan" | "csv" | "history" | "inbox">(initialSubTab);
+  const [draft, setDraft] = useState<InboxSelection | null>(null);
   const t = getStrings(language).income;
-  const [scanDocType, setScanDocType] = useState<"receipt" | "earnings_screenshot">("receipt");
+  const [scanDocType, setScanDocType] = useState<DocumentType>("receipt");
   const [scanText, setScanText] = useState(
     "HPCL Petrol Station - Fuel Total ₹350.00 Date: 2026-12-13"
   );
@@ -135,8 +154,58 @@ export function IncomeLedgerScreen({
     setSubTab(initialSubTab);
   }, [initialSubTab]);
 
+  useEffect(() => {
+    if (sharedSms) setSubTab("inbox");
+  }, [sharedSms]);
+
+  const [scanFile, setScanFile] = useState<DocumentFile | null>(null);
+  const [extracting, setExtracting] = useState(false);
+  useEffect(() => {
+    if (!sharedDocument) return;
+    setSubTab("scan");
+    setExtractedDoc(null);
+    setScanError(null);
+    setScanFile("file" in sharedDocument ? sharedDocument.file : null);
+    setScanText("text" in sharedDocument ? sharedDocument.text : "");
+    clearSharedDocument();
+  }, [sharedDocument, clearSharedDocument]);
+
   const activeSourceId = selectedSourceId || sources[0]?.id || "";
   const sourceNameMap = Object.fromEntries(sources.map((s) => [s.id, s.source_name]));
+
+  function prepareReview(selection: InboxSelection) {
+    setStatusMessage(null);
+    setDraft(selection);
+    if (selection.source_id) setSelectedSourceId(selection.source_id);
+    setSubTab("inbox");
+  }
+
+  function reviewDocument(doc: DocumentExtractionResponse) {
+    if (!doc.document_id) return;
+    const earning = doc.proposed_earnings[0];
+    const expense = doc.proposed_expenses[0];
+    if (earning) {
+      prepareReview({
+        kind: "document", document_id: doc.document_id, source_id: doc.settlement ? activeSourceId : earning.source_id || activeSourceId,
+        amount: earning.gross_amount, occurred_at: earning.earned_at, tip_amount: earning.tip_amount,
+        facts: doc.facts, confidence: doc.items[0].confidence_score.toFixed(2),
+        incentive_amount: earning.incentive_amount, deduction_amount: earning.deduction_amount,
+        settlement: doc.settlement ? {
+          bonus_amount: doc.settlement.bonuses ?? "0.00",
+          expected_payout: doc.settlement.expected_payout,
+          expected_payout_at: doc.settlement.expected_payout_at,
+        } : undefined,
+      });
+    } else if (expense) {
+      const categories = ["Fuel", "Mobile data", "Food / Groceries", "Vehicle maintenance"];
+      prepareReview({
+        kind: "document", document_id: doc.document_id, amount: expense.amount,
+        category: categories.includes(expense.category) ? expense.category : "Other Expense",
+        occurred_at: expense.spent_at, expense_type: expense.expense_type,
+        facts: doc.facts, confidence: doc.items[0].confidence_score.toFixed(2),
+      });
+    }
+  }
 
   const handleSaveEarning = async () => {
     if (!activeSourceId || !grossAmount.trim()) return;
@@ -252,41 +321,39 @@ export function IncomeLedgerScreen({
     }
   };
 
-  const handleExtractText = async () => {
-    if (!scanText.trim()) return;
+  async function extract(payload: Omit<DocumentExtractionRequest, "documentType">) {
+    setExtractedDoc(null);
     setScanError(null);
+    setExtracting(true);
     try {
-      const res = await onExtractDocument({
-        documentType: scanDocType,
-        documentText: scanText.trim(),
-      });
-      setExtractedDoc(res);
-    } catch (err) {
-      setScanError(err instanceof Error ? err.message : "Extraction failed");
+      setExtractedDoc(await onExtractDocument({ ...payload, documentType: scanDocType }));
+      setScanFile(null);
+    } catch (error) {
+      setScanError(error instanceof Error ? error.message : "Document extraction failed");
+    } finally {
+      setExtracting(false);
     }
-  };
+  }
 
-  const handlePickDocumentImage = async () => {
-    setScanError(null);
-    const picked = await DocumentPicker.getDocumentAsync({
-      type: ["image/png", "image/jpeg", "image/webp"],
-      copyToCacheDirectory: true,
-    });
-    if (picked.canceled || !picked.assets?.length) return;
-    const asset = picked.assets[0];
+  async function pickDocument() {
     try {
-      const res = await onExtractDocument({
-        documentType: scanDocType,
-        fileUri: asset.uri,
-        fileName: asset.name,
-        mimeType: asset.mimeType || "image/jpeg",
-        webFile: asset.file,
+      const picked = await DocumentPicker.getDocumentAsync({ type: documentTypes, copyToCacheDirectory: true });
+      if (picked.canceled) return;
+      const asset = picked.assets[0];
+      const mimeType = asset.mimeType || asset.file?.type || "";
+      if (!documentTypes.includes(mimeType) || (asset.size ?? 0) > 4 * 1024 * 1024) {
+        setScanError("Select a PDF, PNG, JPEG or WebP file up to 4 MiB.");
+        return;
+      }
+      setScanFile({
+        fileUri: asset.uri, fileName: asset.name, mimeType, webFile: asset.file, size: asset.size,
       });
-      setExtractedDoc(res);
-    } catch (err) {
-      setScanError(err instanceof Error ? err.message : "Image extraction failed");
+      setExtractedDoc(null);
+      setScanError(null);
+    } catch {
+      setScanError("Could not open the file picker.");
     }
-  };
+  }
 
   const handleConfirmExtractedItems = async () => {
     if (!extractedDoc) return;
@@ -429,6 +496,7 @@ export function IncomeLedgerScreen({
         {(
           [
             { key: "history", label: t.tabOverview },
+            { key: "inbox", label: "Inbox" },
             { key: "log", label: t.tabPlatforms },
             { key: "scan", label: t.tabScan },
             { key: "csv", label: t.tabCsv },
@@ -437,7 +505,7 @@ export function IncomeLedgerScreen({
           <Pressable
             key={tab.key}
             style={[styles.segmentBtn, subTab === tab.key && styles.segmentActive]}
-            onPress={() => setSubTab(tab.key)}
+            onPress={() => { setSubTab(tab.key); setDraft(null); setStatusMessage(null); }}
           >
             <Text style={[styles.segmentText, subTab === tab.key && styles.segmentTextActive]}>
               {tab.label}
@@ -452,6 +520,20 @@ export function IncomeLedgerScreen({
             <Text style={styles.toastText}>✓ {statusMessage}</Text>
           </View>
         </AnimatedEntrance>
+      )}
+
+      {subTab === "inbox" && (
+        <InboxPanel
+          key={activeSourceId}
+          token={inboxToken} sources={sources} sourceId={activeSourceId} consents={consents}
+          sharedSms={sharedSms} clearSharedSms={clearSharedSms}
+          onSource={(id) => { setSelectedSourceId(id); setCsvPreview(null); setDraft(null); }}
+          draft={draft} onClear={(sent) => {
+            if (sent) { setCsvPreview(null); setExtractedDoc(null); }
+            setDraft(null);
+          }}
+          onPosted={onInboxPosted}
+        />
       )}
 
       {subTab === "log" && (
@@ -482,42 +564,42 @@ export function IncomeLedgerScreen({
             <Text style={styles.helperText}>{t.scanHelper}</Text>
 
             <View style={styles.chipWrap}>
-              <QuickChip
-                label={t.expenseReceipt}
-                selected={scanDocType === "receipt"}
-                onPress={() => {
-                  setScanDocType("receipt");
-                  setScanText("HPCL Petrol Station - Fuel Total ₹350.00 Date: 2026-12-13");
+              {([
+                ["receipt", t.expenseReceipt], ["earnings_screenshot", t.earningsScreenshot],
+                ["settlement", "Delivery settlement"],
+              ] as const).map(([kind, label]) => (
+                <QuickChip key={kind} label={label} selected={scanDocType === kind} onPress={() => {
+                  if (extracting) return;
+                  setScanDocType(kind);
                   setExtractedDoc(null);
-                }}
-              />
-              <QuickChip
-                label={t.earningsScreenshot}
-                selected={scanDocType === "earnings_screenshot"}
-                onPress={() => {
-                  setScanDocType("earnings_screenshot");
-                  setScanText(
-                    "QuickBite Delivery Weekly Payout: Gross ₹1,250.00, Bonus ₹150.00, Tips ₹40.00, Platform Fee ₹65.00 Date: 2026-12-12"
-                  );
-                  setExtractedDoc(null);
-                }}
-              />
+                }} />
+              ))}
             </View>
 
-            <View style={styles.previewBox}>
-              <Text style={styles.ledgerMeta}>{scanText}</Text>
-            </View>
-
+            <TextInput multiline accessibilityLabel="Selected receipt text"
+              placeholder="Paste the relevant receipt or settlement lines"
+              style={styles.previewBox} editable={!extracting} maxLength={16384} value={scanText}
+              onChangeText={value => { setScanText(value); setExtractedDoc(null); }} />
             <View style={styles.rowGap}>
-              <View style={{ flex: 1 }}>
-                <SpringPressable style={styles.outlineBtn} onPress={handlePickDocumentImage}>
-                  <Text style={styles.outlineBtnText}>{t.uploadImage}</Text>
-                </SpringPressable>
-              </View>
-              <View style={{ flex: 1 }}>
-                <PrimaryButton label={t.extractScore} onPress={handleExtractText} tone="primary" />
-              </View>
+              <PrimaryButton label="Choose image or PDF" disabled={extracting} onPress={pickDocument} />
+              <PrimaryButton label={t.extractScore} disabled={extracting || !scanText.trim()}
+                onPress={() => extract({ documentText: scanText.trim() })} />
             </View>
+            {scanFile && (
+              <View style={styles.previewBox}>
+                <Text style={styles.ledgerTitle}>{scanFile.fileName}</Text>
+                <Text style={styles.ledgerMeta}>
+                  {scanFile.mimeType === "application/pdf"
+                    ? "Extract text on the ShiftShield server."
+                    : "Image OCR sends this selected image to the configured external provider. Remove private details before sharing."}
+                </Text>
+                <PrimaryButton disabled={extracting}
+                  label={scanFile.mimeType === "application/pdf" ? "Extract PDF" : "Allow external OCR for this image"}
+                  onPress={() => extract({ ...scanFile, allowExternalProcessing: scanFile.mimeType !== "application/pdf" })} />
+                <PrimaryButton disabled={extracting} label="Discard selected file" onPress={() => setScanFile(null)} />
+              </View>
+            )}
+            {extracting && <Text accessibilityLiveRegion="polite">Extracting document…</Text>}
 
             {scanError && (
               <View style={styles.scanErrorBox}>
@@ -538,6 +620,21 @@ export function IncomeLedgerScreen({
                     </Text>
                   </View>
 
+                  {extractedDoc.settlement && (
+                    <>
+                      {Object.entries(extractedDoc.settlement).map(([field, value]) => (
+                        <Text key={field} style={styles.ledgerMeta}>
+                          {field.replace(/_/g, " ")} · {value ?? "Missing"}
+                        </Text>
+                      ))}
+                      <Text style={styles.ledgerTitle}>Delivery platform for review</Text>
+                      <View style={styles.chipWrap}>
+                        {sources.map(source => <QuickChip key={source.id} label={source.source_name}
+                          selected={source.id === activeSourceId} onPress={() => setSelectedSourceId(source.id)} />)}
+                      </View>
+                    </>
+                  )}
+                  {extractedDoc.warnings.map(warning => <Text key={warning} style={styles.ledgerMeta}>{warning}</Text>)}
                   {extractedDoc.items.map((item, idx) => (
                     <View key={idx} style={styles.previewRow}>
                       <View style={styles.rowBetween}>
@@ -553,7 +650,7 @@ export function IncomeLedgerScreen({
                               : item.item_kind}
                         </Text>
                         <StatusPill
-                          label={`${Math.round(item.confidence_score * 100)}% CONFIDENCE`}
+                          label={`${Math.round(item.confidence_score * 100)}% OF CHECKS`}
                           tone={item.confidence_score >= 0.8 ? "success" : "warning"}
                         />
                       </View>
@@ -562,6 +659,13 @@ export function IncomeLedgerScreen({
                           • {r}
                         </Text>
                       ))}
+                      {item.earning && (
+                        <Text style={styles.ledgerMeta}>
+                          Earned {item.earning.earned_at.slice(0, 10)} · Incentives ₹{item.earning.incentive_amount}
+                          {" · "}Tips ₹{item.earning.tip_amount} · Deductions ₹{item.earning.deduction_amount}
+                        </Text>
+                      )}
+                      {item.expense && <Text style={styles.ledgerMeta}>Spent {item.expense.spent_at.slice(0, 10)}</Text>}
                       {item.potential_duplicate && (
                         <Text style={styles.scanErrorText}>
                           ! Potential duplicate: {item.duplicate_reason}
@@ -570,8 +674,12 @@ export function IncomeLedgerScreen({
                     </View>
                   ))}
 
-                  {(extractedDoc.proposed_earnings.length > 0 ||
-                    extractedDoc.proposed_expenses.length > 0) && (
+                  {extractedDoc.document_id && extractedDoc.items.length === 1 && (!extractedDoc.settlement || !!activeSourceId) && (
+                    <PrimaryButton label="Review in inbox" onPress={() => reviewDocument(extractedDoc)} />
+                  )}
+                  {!extractedDoc.settlement && extractedDoc.items.length > 0
+                    && extractedDoc.items.every(item => item.confidence_score >= 0.8
+                      && !item.earning?.is_ambiguous && !item.expense?.is_ambiguous) && (
                     <PrimaryButton
                       label="Confirm & Save Extracted Entry"
                       onPress={handleConfirmExtractedItems}
@@ -658,7 +766,12 @@ export function IncomeLedgerScreen({
                       </Text>
                     </View>
                   ))}
-                  {csvPreview.ready_count > 0 && (
+                  {(csvPreview.ready_count > 0 || !!csvPreview.review_count) && csvPreview.total_rows <= 100 && (
+                    <PrimaryButton label={csvPreview.review_count ? "Compare possible duplicates in inbox" : "Review ready rows in inbox"} onPress={() => prepareReview({
+                      kind: "csv", source_id: activeSourceId, csv_content: csvText,
+                    })} />
+                  )}
+                  {csvPreview.ready_count > 0 && !csvPreview.review_count && (
                     <PrimaryButton
                       label={`Confirm & Import ${csvPreview.ready_count} Record(s)`}
                       onPress={handleCommitCsv}
@@ -675,6 +788,9 @@ export function IncomeLedgerScreen({
       {subTab === "history" && (
         <AnimatedEntrance key="history" delay={20} distance={12}>
           <View style={{ gap: 12 }}>
+            <ProfitabilityPanel token={inboxToken} sources={sources} />
+            <SettlementPanel token={inboxToken} onPosted={onInboxPosted} />
+            <ActivityDrilldown token={inboxToken} initialFilter={activitySelection} onPosted={onInboxPosted} />
             {summary && (
               <SectionCard>
                 <View style={styles.rowBetween}>
@@ -683,9 +799,13 @@ export function IncomeLedgerScreen({
                 </View>
                 <CountUpAmount value={summary.gross_recorded_income} style={styles.totalEarnBig} />
                 <Text style={[styles.ledgerMeta, { marginBottom: 4 }]}>
-                  {t.deductions}: -₹{formatInr(summary.platform_deductions).replace(".00", "")} ·{" "}
-                  {t.workCosts}: -₹{formatInr(summary.recorded_work_expenses).replace(".00", "")} ·{" "}
-                  {t.netTakeHome}: ₹{formatInr(summary.net_work_earnings).replace(".00", "")}
+                  {Number(summary.platform_deductions) > 0
+                    ? t.deductions + " −₹" + formatInr(summary.platform_deductions)
+                    : "Platform deductions unrecorded"} ·{" "}
+                  {Number(summary.recorded_work_expenses) > 0
+                    ? t.workCosts + " −₹" + formatInr(summary.recorded_work_expenses)
+                    : "Work expenses unknown"} ·{" "}
+                  Net after recorded costs ₹{formatInr(summary.net_work_earnings)}
                 </Text>
                 {trends && trends.points.length > 0 && (
                   <WeeklyBarChart
@@ -766,6 +886,8 @@ export function IncomeLedgerScreen({
               )}
             </SectionCard>
 
+            <LedgerEvidence token={inboxToken} onPosted={onInboxPosted} />
+
             <SectionCard>
               <Text style={styles.sectionTitle}>{t.recentShifts} ({earnings.length})</Text>
               {earnings.map((e) => (
@@ -780,7 +902,7 @@ export function IncomeLedgerScreen({
                     </Text>
                   </View>
                   <StatusPill
-                    label={e.data_provenance.toUpperCase()}
+                    label={e.data_provenance === "partner_verified" ? "RECORDED" : e.data_provenance.toUpperCase()}
                     tone={e.data_provenance === "imported" ? "info" : "neutral"}
                   />
                 </View>

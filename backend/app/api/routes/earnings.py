@@ -3,7 +3,7 @@
 from datetime import datetime
 import uuid
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, status
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -18,7 +18,11 @@ from app.schemas.csv_import import (
     CsvImportPreviewResponse,
 )
 from app.schemas.earning import EarningCreate, EarningOut
+from app.schemas.jobs import JobOut, SelectedCsv
+from app.services.ingestion import enqueue
+from app.services.inbox import mutation
 from app.services.audit import record_audit_event
+from app.services.ledger import IdempotencyKey, claim_operation, post_records, replay_record, void_record
 from app.services.csv_import import CsvImportError, commit_csv_import, preview_csv_import
 
 MAX_CSV_UPLOAD_BYTES = 1_048_576  # 1 MB limit per Section 15 file validation rules
@@ -37,6 +41,7 @@ def list_earnings(
     """List earning records for the authenticated worker with optional filters."""
     stmt = select(Earning).where(Earning.worker_id == current_worker.id)
     if source_id is not None:
+        _get_owned_source(db, source_id, current_worker)
         stmt = stmt.where(Earning.source_id == source_id)
     if start_date is not None:
         stmt = stmt.where(Earning.earned_at >= start_date)
@@ -51,17 +56,15 @@ def list_earnings(
 @router.post("", response_model=EarningOut, status_code=status.HTTP_201_CREATED)
 def create_earning(
     payload: EarningCreate,
+    idempotency_key: IdempotencyKey = None,
     current_worker: Worker = Depends(get_current_worker),
     db: Session = Depends(get_db),
 ) -> EarningOut:
     """Record a new earning entry linked to an owned income source."""
-    source = db.get(IncomeSource, payload.source_id)
-    if source is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Income source not found",
-        )
-    ensure_worker_access(source.worker_id, current_worker)
+    _get_owned_source(db, payload.source_id, current_worker)
+    operation = claim_operation(db, current_worker.id, idempotency_key, payload)
+    if operation and operation.result:
+        return EarningOut.model_validate(replay_record(db, operation, Earning))
 
     if payload.reference_id:
         duplicate = db.scalar(
@@ -72,6 +75,7 @@ def create_earning(
             )
         )
         if duplicate is not None:
+            db.rollback()
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Duplicate earning reference_id for this income source",
@@ -92,9 +96,8 @@ def create_earning(
         data_provenance=payload.data_provenance.value,
         notes=payload.notes,
     )
-    db.add(earning)
     try:
-        db.flush()
+        post_records(db, current_worker, [earning])
     except IntegrityError as exc:
         db.rollback()
         raise HTTPException(
@@ -102,6 +105,8 @@ def create_earning(
             detail="Duplicate earning record detected",
         ) from exc
 
+    if operation:
+        operation.result = {"id": str(earning.id)}
     record_audit_event(
         db,
         worker_id=current_worker.id,
@@ -145,7 +150,7 @@ def preview_csv_earnings_import(
             default_currency=payload.default_currency,
         )
     except CsvImportError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+        raise HTTPException(status_code=422, detail="Invalid CSV") from exc
 
 
 @router.post("/import/upload-preview", response_model=CsvImportPreviewResponse)
@@ -190,20 +195,38 @@ async def upload_csv_earnings_preview(
             default_currency=default_currency,
         )
     except CsvImportError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+        raise HTTPException(status_code=422, detail="Invalid CSV") from exc
 
 
-@router.post("/import/commit", response_model=CsvImportCommitResponse, status_code=status.HTTP_201_CREATED)
+@router.post("/import/commit", response_model=CsvImportCommitResponse, status_code=status.HTTP_201_CREATED,
+             responses={202: {"model": JobOut, "description": "Queued for inbox review"}})
 def commit_csv_earnings_import(
     payload: CsvImportCommitRequest,
+    request: Request,
+    idempotency_key: IdempotencyKey = None,
     current_worker: Worker = Depends(get_current_worker),
     db: Session = Depends(get_db),
-) -> CsvImportCommitResponse:
+) -> CsvImportCommitResponse | Response:
     """Confirm and persist validated non-duplicate CSV earning records."""
     source = _get_owned_source(db, payload.source_id, current_worker)
+    if payload.connection_id is not None:
+        if not current_worker.is_synthetic or not request.app.state.settings.demo_enabled:
+            raise HTTPException(403)
+        if not idempotency_key or payload.default_currency != "INR" or not payload.confirmed:
+            raise HTTPException(422)
+        selection = SelectedCsv(kind="csv", connection_id=payload.connection_id,
+                                source_id=source.id, csv_content=payload.csv_content)
+        with mutation(db):
+            job = enqueue(db, current_worker, payload.connection_id, selection, idempotency_key)
+        return Response(JobOut.model_validate(job).model_dump_json(), status_code=202,
+                        media_type="application/json")
     try:
+        operation = claim_operation(db, current_worker.id, idempotency_key, payload)
+        if operation and operation.result:
+            return CsvImportCommitResponse.model_validate(operation.result)
         return commit_csv_import(
             db,
+            operation=operation,
             worker_id=current_worker.id,
             source=source,
             csv_content=payload.csv_content,
@@ -211,7 +234,8 @@ def commit_csv_earnings_import(
             confirmed=payload.confirmed,
         )
     except CsvImportError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+        db.rollback()
+        raise HTTPException(status_code=422, detail="Invalid CSV") from exc
 
 
 @router.get("/{earning_id}", response_model=EarningOut)
@@ -248,5 +272,5 @@ def delete_earning(
         resource_type="earning",
         resource_id=str(earning.id),
     )
-    db.delete(earning)
+    void_record(db, earning)
     db.commit()

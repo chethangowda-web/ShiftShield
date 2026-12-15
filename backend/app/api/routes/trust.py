@@ -1,11 +1,12 @@
 """Trust, Grievance Handling & 4-Pillar Gig Worker BFSI Bundle routes."""
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_worker
 from app.core.database import get_db
-from app.models.tables import Worker
+from app.models.tables import AuditEvent, Worker
 from app.schemas.safety import (
     GigWorkerBFSIBundleResponse,
     GrievanceCreateRequest,
@@ -50,6 +51,14 @@ def create_grievance(
     db: Session = Depends(get_db),
 ) -> GrievanceTicketOut:
     """File a fraud, payout delay, or fee dispute grievance ticket with transparent SLA & audit log."""
+    if payload.provider_reference is not None:
+        owned = db.scalar(select(AuditEvent.id).where(
+            AuditEvent.worker_id == current_worker.id,
+            AuditEvent.event_type == "sandbox_payout_requested",
+            AuditEvent.resource_id == payload.provider_reference,
+        ))
+        if owned is None:
+            raise HTTPException(404, "Unknown payout reference")
     return file_grievance_ticket(db, worker=current_worker, payload=payload)
 
 

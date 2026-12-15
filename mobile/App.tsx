@@ -1,3 +1,4 @@
+import { initialPlan, type PlanInputs } from "./src/planning";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Platform,
@@ -19,13 +20,17 @@ import {
 import { VoiceCommandDock } from "./src/components/VoiceCommandDock";
 import { getStrings, LANGUAGE_OPTIONS, nextLanguage } from "./src/i18n/translations";
 import { AskAiScreen } from "./src/screens/AskAiScreen";
+import type { ActivityFilter } from "./src/types/api";
 import { HomeScreen } from "./src/screens/HomeScreen";
 import { IncomeLedgerScreen } from "./src/screens/IncomeLedgerScreen";
 import { OnboardingScreen } from "./src/screens/OnboardingScreen";
 import { PlanScreen } from "./src/screens/PlanScreen";
 import { ProfileScreen } from "./src/screens/ProfileScreen";
 import { SplashScreen } from "./src/screens/SplashScreen";
+import { GmailFixtureScreen, gmailFixtureWeb } from "./src/screens/GmailFixtureScreen";
 import { colors, radii } from "./src/theme/tokens";
+import { SelectedSmsShare, type SharedDocument } from "./src/ingestion/SelectedSmsShare";
+import type { AlertResult } from "./src/ingestion/bankAlerts";
 import {
   AuditEvent,
   ConsentRecord,
@@ -57,6 +62,10 @@ import {
 type TabKey = "Home" | "Income" | "Plan" | "Ask AI" | "Profile";
 
 export default function App() {
+  return gmailFixtureWeb ? <GmailFixtureScreen /> : <ShiftShieldApp />;
+}
+
+function ShiftShieldApp() {
   const [activeTab, setActiveTab] = useState<TabKey>("Home");
   const [profiles, setProfiles] = useState<DemoProfileSummary[]>([]);
   const [activeProfile, setActiveProfile] = useState<DemoProfileSummary | null>(null);
@@ -86,7 +95,24 @@ export default function App() {
   const [voiceLang, setVoiceLang] = useState<string>("en");
   const [pendingVoiceUiAction, setPendingVoiceUiAction] = useState<Record<string, unknown> | null>(null);
   const [planSubTab, setPlanSubTab] = useState<"safe" | "whatif" | "twin" | "bills">("safe");
-  const [incomeSubTab, setIncomeSubTab] = useState<"log" | "scan" | "csv" | "history">("history");
+  const [incomeSubTab, setIncomeSubTab] = useState<"log" | "scan" | "csv" | "history" | "inbox">("history");
+  const [activitySelection, setActivitySelection] = useState<{ filter: ActivityFilter; workerId: string }>();
+  const [sharedSms, setSharedSms] = useState<AlertResult | null>(null);
+  const [sharedDocument, setSharedDocument] = useState<SharedDocument | null>(null);
+  const receiveDocument = useCallback((selection: SharedDocument) => {
+    setSharedDocument(selection);
+    setShowSplash(false);
+    setShowOnboarding(false);
+    setIncomeSubTab("scan");
+    setActiveTab("Income");
+  }, []);
+  const receiveSmsShare = useCallback((result: AlertResult) => {
+    setSharedSms(result);
+    setShowSplash(false);
+    setShowOnboarding(false);
+    setIncomeSubTab("inbox");
+    setActiveTab("Income");
+  }, []);
   const [askSubTab, setAskSubTab] = useState<"copilot" | "scamshield">("copilot");
   const [incomeFocus, setIncomeFocus] = useState<"earning" | "expense">("earning");
   const [prefillDropPct, setPrefillDropPct] = useState<string>("35");
@@ -120,8 +146,12 @@ export default function App() {
     pendingVoiceUiActionRef.current = pendingVoiceUiAction;
   }, [pendingVoiceUiAction]);
 
-  const loadWorkerData = useCallback(async (profile: DemoProfileSummary) => {
-    setLoading(true);
+  const workerLoad = useRef(0);
+  const calculation = useRef(0);
+  const loadWorkerData = useCallback(async (profile: DemoProfileSummary, quiet = false) => {
+    const loadId = ++workerLoad.current;
+    const planId = ++calculation.current;
+    if (!quiet) setLoading(true);
     setError(null);
     try {
       const token = profile.access_token;
@@ -156,22 +186,14 @@ export default function App() {
         shiftShieldApi.getBfsiBundle(token),
         shiftShieldApi.listGrievances(token),
       ]);
-      const horizonDays = profile.worker.obligation_horizon_days || 14;
-      const liveCash = Math.max(
-        0,
-        (parseFloat(sumData.net_work_earnings) || 0) -
-          (parseFloat(sumData.recorded_household_expenses) || 0) -
-          (parseFloat(sumData.recorded_financial_obligations_paid) || 0) -
-          (parseFloat(sumData.recorded_other_expenses) || 0)
-      ).toFixed(2);
-      const stsData = await shiftShieldApi.calculateSafeToSpend(token, {
-        available_funds: liveCash,
-        expected_income: "0.00",
-        period_days: horizonDays,
-      });
+      if (loadId !== workerLoad.current) return;
+      const inputs = initialPlan(sumData, profile.worker.obligation_horizon_days ?? 14);
+      const stsData = await shiftShieldApi.calculateSafeToSpend(token, inputs);
 
+      if (loadId !== workerLoad.current) return;
+      if (quiet && activeProfileRef.current?.worker.id !== profile.worker.id) return;
       setSummary(sumData);
-      setSafeToSpend(stsData);
+      if (planId === calculation.current) setSafeToSpend(stsData);
       setSources(srcData);
       setEarnings(earnData);
       setExpenses(expData);
@@ -186,9 +208,11 @@ export default function App() {
       setBfsiBundle(bundleData);
       setGrievances(grievanceData);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load worker data");
+      if (loadId === workerLoad.current) {
+        setError(err instanceof Error ? err.message : "Failed to load worker data");
+      }
     } finally {
-      setLoading(false);
+      if (loadId === workerLoad.current) setLoading(false);
     }
   }, []);
 
@@ -277,23 +301,27 @@ export default function App() {
     return res;
   };
 
-  const handleCalculateSafeToSpend = async (payload: {
-    available_funds: string;
-    expected_income: string;
-    period_days: number;
-  }) => {
+  const handleCalculateSafeToSpend = async (payload: PlanInputs) => {
     if (!activeProfile) return;
-    const res = await shiftShieldApi.calculateSafeToSpend(activeProfile.access_token, payload);
-    setSafeToSpend(res);
+    const id = ++calculation.current;
+    setError(null);
+    try {
+      const result = await shiftShieldApi.calculateSafeToSpend(activeProfile.access_token, payload);
+      if (id === calculation.current && result.worker_id === activeProfileRef.current?.worker.id) {
+        setSafeToSpend(result);
+      }
+    } catch (err) {
+      if (id === calculation.current) setError(err instanceof Error ? err.message : "Calculation failed");
+    }
   };
 
   const handleToggleObligationStatus = async (ob: Obligation) => {
     if (!activeProfile) return;
     const nextStatus = ob.status === "paid" ? "upcoming" : "paid";
     await shiftShieldApi.updateObligationStatus(activeProfile.access_token, ob.id, nextStatus);
-    await loadWorkerData(activeProfile);
     setSafeToSpend(null);
     setScenarioResult(null);
+    await loadWorkerData(activeProfile);
   };
 
   const handleAddSource = async (payload: {
@@ -314,17 +342,17 @@ export default function App() {
   }) => {
     if (!activeProfile) return;
     await shiftShieldApi.createObligation(activeProfile.access_token, payload);
-    await loadWorkerData(activeProfile);
     setSafeToSpend(null);
     setScenarioResult(null);
+    await loadWorkerData(activeProfile);
   };
 
   const handleDeleteObligation = async (obligationId: string) => {
     if (!activeProfile) return;
     await shiftShieldApi.deleteObligation(activeProfile.access_token, obligationId);
-    await loadWorkerData(activeProfile);
     setSafeToSpend(null);
     setScenarioResult(null);
+    await loadWorkerData(activeProfile);
   };
 
   const handleAddReserve = async (payload: {
@@ -334,9 +362,9 @@ export default function App() {
   }) => {
     if (!activeProfile) return;
     await shiftShieldApi.createReserve(activeProfile.access_token, payload);
-    await loadWorkerData(activeProfile);
     setSafeToSpend(null);
     setScenarioResult(null);
+    await loadWorkerData(activeProfile);
   };
 
   const handleCreateCustomProfile = async (payload: {
@@ -792,8 +820,7 @@ export default function App() {
     setProfiles((prev) =>
       prev.map((p) => (p.worker.id === updatedWorker.id ? updatedProfile : p))
     );
-    const refreshedShock = await shiftShieldApi.analyzeIncomeShock(activeProfile.access_token);
-    setIncomeShock(refreshedShock);
+    await loadWorkerData(updatedProfile, true);
   };
 
   const t = getStrings(voiceLang);
@@ -804,6 +831,7 @@ export default function App() {
     <SafeAreaView style={styles.outerRoot}>
       <StatusBar style="dark" />
       <View style={styles.appShell}>
+        <SelectedSmsShare onSelection={receiveSmsShare} onDocument={receiveDocument} />
         {showSplash ? (
           <SplashScreen
             language={voiceLang}
@@ -862,7 +890,15 @@ export default function App() {
               {!loading && activeTab === "Home" && (
                 <AnimatedEntrance key="tab-home" delay={0} distance={10} style={{ flex: 1 }}>
                   <HomeScreen
+                    key={activeProfile?.worker.id}
                     summary={summary}
+                    token={activeProfile?.access_token ?? ""}
+                    onOpenActivity={filter => {
+                      if (!activeProfile) return;
+                      setActivitySelection({ filter, workerId: activeProfile.worker.id });
+                      setIncomeSubTab("history");
+                      setActiveTab("Income");
+                    }}
                     safeToSpend={safeToSpend}
                     reserves={reserves}
                     incomeShock={incomeShock}
@@ -880,6 +916,16 @@ export default function App() {
               {!loading && activeTab === "Income" && (
                 <AnimatedEntrance key="tab-income" delay={0} distance={10} style={{ flex: 1 }}>
                   <IncomeLedgerScreen
+                    key={activeProfile?.worker.id}
+                    inboxToken={activeProfile?.access_token ?? ""}
+                    sharedDocument={sharedDocument}
+                    clearSharedDocument={() => setSharedDocument(null)}
+                    sharedSms={sharedSms}
+                    clearSharedSms={() => setSharedSms(null)}
+                    consents={consents}
+                    onInboxPosted={async () => {
+                      if (activeProfile) await loadWorkerData(activeProfile, true);
+                    }}
                     language={voiceLang}
                     sources={sources}
                     earnings={earnings}
@@ -887,6 +933,7 @@ export default function App() {
                     trends={trends}
                     summary={summary}
                     initialSubTab={incomeSubTab}
+                    activitySelection={activitySelection?.workerId === activeProfile?.worker.id ? activitySelection?.filter : undefined}
                     focusSection={incomeFocus}
                     onAddSource={handleAddSource}
                     onAddEarning={handleAddEarning}
@@ -908,9 +955,10 @@ export default function App() {
               {!loading && activeTab === "Plan" && (
                 <AnimatedEntrance key="tab-plan" delay={0} distance={10} style={{ flex: 1 }}>
                   <PlanScreen
+                    key={activeProfile?.worker.id}
+                    opportunityToken={activeProfile?.access_token ?? ""}
                     language={voiceLang}
                     summary={summary}
-                    trends={trends}
                     defaultHorizonDays={activeProfile?.worker.obligation_horizon_days ?? 14}
                     obligations={obligations}
                     reserves={reserves}

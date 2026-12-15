@@ -1,6 +1,9 @@
 """Tests for Step 2: Receipt/screenshot extraction, confidence scores, duplicate detection, and LLM adapter."""
 
 from decimal import Decimal
+from io import BytesIO
+
+from PIL import Image
 
 
 def test_receipt_and_earnings_screenshot_extraction_with_confidence(client):
@@ -97,11 +100,13 @@ def test_raw_image_upload_without_vision_key_returns_honest_503_and_rejects_bad_
     assert bad_file.status_code == 400
 
     # Binary image without Vision API key returns 503 rather than inventing figures
+    image = BytesIO()
+    Image.new("RGB", (12, 12)).save(image, format="JPEG")
     no_key_img = client.post(
         "/api/v1/extract/document",
         headers=headers,
-        data={"document_type": "receipt"},
-        files={"file": ("receipt.jpg", b"\xff\xd8\xff\xe0fakejpeg", "image/jpeg")},
+        data={"document_type": "receipt", "allow_external_processing": "true"},
+        files={"file": ("receipt.jpg", image.getvalue(), "image/jpeg")},
     )
     assert no_key_img.status_code == 503
     assert "GEMINI_API_KEY" in no_key_img.json()["detail"]

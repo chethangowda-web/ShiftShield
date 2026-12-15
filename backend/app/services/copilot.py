@@ -4,7 +4,7 @@ All numeric outputs come strictly from deterministic Python calculation services
 Write/ledger entries proposed from text or voice always require explicit user confirmation.
 """
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import re
 from typing import TypedDict
@@ -29,6 +29,7 @@ from app.schemas.copilot import (
 )
 from app.schemas.intelligence import DigitalTwinRequest, WhatIfScenarioRequest
 from app.services.audit import record_audit_event
+from app.services.ledger import claim_operation, post_records
 from app.services.digital_twin import TwinEarningPoint, TwinExpensePoint, simulate_digital_twin
 from app.services.financial_engine import (
     DetailedObligationInput,
@@ -2252,20 +2253,34 @@ def confirm_proposed_entries(
     *,
     worker: Worker,
     payload: CopilotConfirmEntriesRequest,
+    idempotency_key: str | None = None,
 ) -> CopilotConfirmEntriesResponse:
     """Persist user-confirmed copilot-extracted earnings and expenses."""
     if not payload.confirmed:
         raise ValueError("Explicit confirmation is required before saving proposed entries")
 
-    saved_earning_ids: list[uuid.UUID] = []
-    saved_expense_ids: list[uuid.UUID] = []
+    # Validate the entire batch before creating any sources or ledger rows.
+    source_ids = {entry.source_id for entry in payload.earnings if entry.source_id is not None}
+    owned_sources = {}
+    if source_ids:
+        rows = db.scalars(select(IncomeSource).where(
+            IncomeSource.worker_id == worker.id, IncomeSource.id.in_(source_ids)
+        ))
+        owned_sources = {row.id: row for row in rows}
+        if owned_sources.keys() != source_ids:
+            raise ValueError("Referenced income source not found for worker")
+
+    operation = claim_operation(db, worker.id, idempotency_key, payload)
+    if operation and operation.result:
+        return CopilotConfirmEntriesResponse(
+            **operation.result, summary_after_save=_confirmation_summary(db, worker),
+        )
+    earnings, expenses = [], []
 
     for item in payload.earnings:
         source: IncomeSource | None = None
         if item.source_id is not None:
-            source = db.get(IncomeSource, item.source_id)
-            if source is None or source.worker_id != worker.id:
-                raise ValueError("Referenced income source not found for worker")
+            source = owned_sources[item.source_id]
         else:
             source = db.scalar(
                 select(IncomeSource).where(
@@ -2297,9 +2312,7 @@ def confirm_proposed_entries(
             data_provenance="manual",
             notes=item.notes or "Confirmed from AI copilot entry",
         )
-        db.add(earning)
-        db.flush()
-        saved_earning_ids.append(earning.id)
+        earnings.append(earning)
 
     for exp_item in payload.expenses:
         expense = Expense(
@@ -2313,9 +2326,11 @@ def confirm_proposed_entries(
             data_provenance="manual",
             description=exp_item.description or "Confirmed from AI copilot entry",
         )
-        db.add(expense)
-        db.flush()
-        saved_expense_ids.append(expense.id)
+        expenses.append(expense)
+
+    post_records(db, worker, earnings + expenses)
+    saved_earning_ids = [record.id for record in earnings]
+    saved_expense_ids = [record.id for record in expenses]
 
     record_audit_event(
         db,
@@ -2328,11 +2343,22 @@ def confirm_proposed_entries(
             "saved_expenses_count": len(saved_expense_ids),
         },
     )
+    # Validate the new summary before committing the batch.
+    db.flush()
+    response = CopilotConfirmEntriesResponse(
+        saved_earning_ids=saved_earning_ids,
+        saved_expense_ids=saved_expense_ids,
+        summary_after_save=_confirmation_summary(db, worker),
+    )
+    if operation:
+        operation.result = response.model_dump(mode="json", exclude={"summary_after_save"})
     db.commit()
+    return response
 
-    # Return updated deterministic net earnings summary
+
+def _confirmation_summary(db: Session, worker: Worker):
     _w, _s, all_earnings, all_expenses, all_obs, all_res = _load_worker_ledger(db, worker.id)
-    summary = calculate_net_earnings_summary(
+    return calculate_net_earnings_summary(
         worker_id=worker.id,
         earnings=[
             EarningRecordInput(
@@ -2371,8 +2397,3 @@ def confirm_proposed_entries(
         is_synthetic_profile=worker.is_synthetic,
     )
 
-    return CopilotConfirmEntriesResponse(
-        saved_earning_ids=saved_earning_ids,
-        saved_expense_ids=saved_expense_ids,
-        summary_after_save=summary,
-    )

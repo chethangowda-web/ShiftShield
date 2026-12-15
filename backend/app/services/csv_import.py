@@ -5,18 +5,22 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 import hashlib
 import io
+import re
 import uuid
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models.tables import Earning, IncomeSource
+from app.models.ledger import LedgerOperation
+from app.models.ledger_backfill_v1 import utc
+from app.models.tables import Earning, IncomeSource, Worker
 from app.schemas.csv_import import (
     CsvImportCommitResponse,
     CsvImportPreviewResponse,
     CsvPreviewRow,
 )
 from app.services.audit import record_audit_event
+from app.services.ledger import post_records
 from app.services.financial_engine import quantize_money
 
 
@@ -35,7 +39,8 @@ _HEADER_ALIASES = {
     "incentive": "incentive_amount",
     "incentives": "incentive_amount",
     "incentive_amount": "incentive_amount",
-    "bonus": "incentive_amount",
+    "bonus": "bonus_amount",
+    "bonuses": "bonus_amount",
     "tip": "tip_amount",
     "tips": "tip_amount",
     "tip_amount": "tip_amount",
@@ -54,13 +59,22 @@ _HEADER_ALIASES = {
     "transaction_id": "reference_id",
     "txn_id": "reference_id",
     "ref_id": "reference_id",
+    "status": "status",
+    "payment_status": "status",
+    "transaction_status": "status",
     "notes": "notes",
     "note": "notes",
 }
 
 
 def _parse_money(raw: str | None, default: Decimal | None = None) -> Decimal:
-    cleaned = (raw or "").strip().replace(",", "")
+    cleaned = (raw or "").strip()
+    if cleaned and not re.fullmatch(
+        r"(?:[0-9]{1,12}|[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,2}(?:,[0-9]{2})+,[0-9]{3})(?:\.[0-9]{1,2})?",
+        cleaned,
+    ):
+        raise ValueError("Invalid money amount or precision")
+    cleaned = cleaned.replace(",", "")
     if not cleaned:
         if default is not None:
             return default
@@ -68,9 +82,9 @@ def _parse_money(raw: str | None, default: Decimal | None = None) -> Decimal:
     try:
         val = quantize_money(Decimal(cleaned))
     except InvalidOperation as exc:
-        raise ValueError(f"Invalid money amount '{raw}'") from exc
-    if val < Decimal("0.00"):
-        raise ValueError(f"Money amount cannot be negative ('{raw}')")
+        raise ValueError("Invalid money amount") from exc
+    if not val.is_finite() or val < 0 or val >= Decimal("1000000000000"):
+        raise ValueError("Money amount out of range")
     return val
 
 
@@ -96,7 +110,7 @@ def _parse_datetime(raw: str | None, *, required: bool) -> datetime | None:
         except ValueError:
             continue
 
-    raise ValueError(f"Unrecognized date format '{raw}' (use YYYY-MM-DD or ISO-8601)")
+    raise ValueError("Unrecognized date format (use YYYY-MM-DD or ISO-8601)")
 
 
 def _build_fingerprint(
@@ -110,7 +124,7 @@ def _build_fingerprint(
     currency: str,
 ) -> str:
     canonical = (
-        f"{source_id}|{earned_at.astimezone(timezone.utc).isoformat()}|"
+        f"{source_id}|{utc(earned_at).isoformat()}|"
         f"{gross:.2f}|{incentive:.2f}|{tip:.2f}|{deduction:.2f}|{currency}"
     )
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
@@ -145,23 +159,32 @@ def preview_csv_import(
     if not reader.fieldnames:
         raise CsvImportError("CSV header row is missing")
 
+    keys = [_HEADER_ALIASES[h.strip().lower()] for h in reader.fieldnames if h.strip().lower() in _HEADER_ALIASES]
+    if len(keys) != len(set(keys)):
+        raise CsvImportError("Ambiguous duplicate financial columns")
     mapped_headers = {_HEADER_ALIASES.get(h.strip().lower()) for h in reader.fieldnames if h}
     if "gross_amount" not in mapped_headers or "earned_at" not in mapped_headers:
         raise CsvImportError(
             "CSV must include gross_amount (or gross/amount) and earned_at (or date) columns"
         )
 
-    existing_refs = set(
-        db.scalars(
-            select(Earning.reference_id).where(
-                Earning.worker_id == worker_id,
-                Earning.source_id == source.id,
-                Earning.reference_id.is_not(None),
-            )
-        ).all()
-    )
-
-    seen_in_batch: set[str] = set()
+    # Match both historical generated keys and supplied references. Equal
+    # components under distinct supplied references can be distinct jobs.
+    fingerprints = {}
+    refs = {}
+    for entry in db.scalars(select(Earning).where(
+        Earning.worker_id == worker_id, Earning.source_id == source.id,
+    )):
+        existing = _build_fingerprint(
+            source_id=source.id, earned_at=entry.earned_at, gross=entry.gross_amount,
+            incentive=entry.incentive_amount, tip=entry.tip_amount,
+            deduction=entry.deduction_amount, currency=entry.currency,
+        )
+        if entry.reference_id:
+            refs[entry.reference_id.upper()] = existing
+        fingerprints.setdefault(existing, set()).add(entry.reference_id)
+    seen_in_batch = set()
+    review_count = 0
     preview_rows: list[CsvPreviewRow] = []
     ready_count = 0
     duplicate_count = 0
@@ -176,8 +199,16 @@ def preview_csv_import(
 
         row = _normalize_row(raw_row)
         try:
+            if "status" in row and row["status"].lower() not in {"earned", "completed", "paid", "settled", "success"}:
+                raise ValueError("Verify payment status before importing")
+            if None in raw_row:
+                raise ValueError("Unexpected extra columns")
             gross = _parse_money(row.get("gross_amount"))
             incentive = _parse_money(row.get("incentive_amount"), default=Decimal("0.00"))
+            bonus = _parse_money(row["bonus_amount"]) if row.get("bonus_amount") else None
+            incentive += bonus or Decimal("0.00")
+            if incentive >= Decimal("1000000000000"):
+                raise ValueError("Combined incentives exceed the supported limit")
             tip = _parse_money(row.get("tip_amount"), default=Decimal("0.00"))
             deduction = _parse_money(row.get("deduction_amount"), default=Decimal("0.00"))
             if gross + incentive + tip <= Decimal("0.00"):
@@ -185,11 +216,13 @@ def preview_csv_import(
 
             currency = (row.get("currency") or normalized_default_currency).strip().upper()
             if len(currency) != 3 or not currency.isalpha():
-                raise ValueError(f"Invalid currency '{currency}'")
+                raise ValueError("Invalid currency")
 
             earned_at = _parse_datetime(row.get("earned_at"), required=True)
             payout_at = _parse_datetime(row.get("payout_at"), required=False)
             assert earned_at is not None
+            if payout_at and payout_at < earned_at:
+                raise ValueError("Payout precedes earning")
 
             fingerprint = _build_fingerprint(
                 source_id=source.id,
@@ -202,17 +235,21 @@ def preview_csv_import(
             )
             effective_ref = row.get("reference_id") or fingerprint
 
-            if effective_ref in existing_refs or effective_ref in seen_in_batch:
+            identity = effective_ref.upper()
+            if identity in refs and refs[identity] != fingerprint:
+                raise ValueError("Reference reused with conflicting financial fields")
+            if identity in refs:
                 duplicate_count += 1
                 reason = (
                     "Duplicate entry within the same CSV file"
-                    if effective_ref in seen_in_batch
+                    if identity in seen_in_batch
                     else "Already imported or recorded with matching reference/fingerprint"
                 )
                 preview_rows.append(
                     CsvPreviewRow(
                         row_number=idx,
                         status="duplicate",
+                        bonus_amount=bonus,
                         reason=reason,
                         reference_id=effective_ref,
                         fingerprint=fingerprint,
@@ -228,15 +265,25 @@ def preview_csv_import(
                 )
                 continue
 
-            seen_in_batch.add(effective_ref)
-            ready_count += 1
-            total_ready_gross += gross + incentive + tip
-            total_ready_deductions += deduction
+            prior = fingerprints.get(fingerprint, set())
+            review = bool(prior and (not row.get("reference_id") or fingerprint in prior or None in prior
+                                     or any((ref or "").startswith(("doc:", "msg:")) for ref in prior)))
+            refs[identity] = fingerprint
+            fingerprints.setdefault(fingerprint, set()).add(effective_ref)
+            seen_in_batch.add(identity)
+            if review:
+                review_count += 1
+            else:
+                ready_count += 1
+                total_ready_gross += gross + incentive + tip
+                total_ready_deductions += deduction
 
             preview_rows.append(
                 CsvPreviewRow(
                     row_number=idx,
-                    status="ready",
+                    status="review" if review else "ready",
+                    reason="Matching earning details. Compare in Inbox." if review else None,
+                    bonus_amount=bonus,
                     reference_id=effective_ref,
                     fingerprint=fingerprint,
                     gross_amount=gross,
@@ -264,6 +311,7 @@ def preview_csv_import(
         source_id=source.id,
         source_name=source.source_name,
         total_rows=len(preview_rows),
+        review_count=review_count,
         ready_count=ready_count,
         duplicate_count=duplicate_count,
         invalid_count=invalid_count,
@@ -282,11 +330,15 @@ def commit_csv_import(
     csv_content: str,
     default_currency: str = "INR",
     confirmed: bool = True,
+    operation: LedgerOperation | None = None,
 ) -> CsvImportCommitResponse:
     """Persist confirmed non-duplicate CSV rows and write an audit trail event."""
     if not confirmed:
         raise CsvImportError("User confirmation is required before committing CSV import")
 
+    from app.services.reconciliation import serialize
+
+    serialize(db, worker_id)
     preview = preview_csv_import(
         db,
         worker_id=worker_id,
@@ -295,6 +347,8 @@ def commit_csv_import(
         default_currency=default_currency,
     )
 
+    if preview.review_count:
+        raise CsvImportError("Resolve possible duplicates in the inbox")
     created_earnings: list[Earning] = []
     for row in preview.rows:
         if row.status != "ready":
@@ -317,10 +371,9 @@ def commit_csv_import(
             data_provenance="imported",
             notes=row.notes or "CSV import",
         )
-        db.add(earning)
         created_earnings.append(earning)
 
-    db.flush()
+    post_records(db, db.get(Worker, worker_id), created_earnings, recorded_via="csv_import")
 
     record_audit_event(
         db,
@@ -335,12 +388,14 @@ def commit_csv_import(
             "skipped_invalid_count": preview.invalid_count,
         },
     )
-    db.commit()
-
-    return CsvImportCommitResponse(
+    result = CsvImportCommitResponse(
         source_id=source.id,
         imported_count=len(created_earnings),
         skipped_duplicate_count=preview.duplicate_count,
         skipped_invalid_count=preview.invalid_count,
         imported_earning_ids=[e.id for e in created_earnings],
     )
+    if operation:
+        operation.result = result.model_dump(mode="json")
+    db.commit()
+    return result

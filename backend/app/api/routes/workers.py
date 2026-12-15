@@ -2,13 +2,13 @@
 
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
 from app.api.deps import ensure_worker_access, get_current_worker
 from app.core.database import get_db
-from app.core.security import create_worker_token
+from app.core.security import session_token, start_session
 from app.models.tables import Worker, WorkerCategory
 from app.schemas.worker import (
     WorkerCreate,
@@ -20,11 +20,16 @@ from app.schemas.worker import (
 from app.services.audit import record_audit_event
 
 router = APIRouter(prefix="/workers", tags=["workers"])
+local_router = APIRouter(prefix="/workers", tags=["development"])
 
 
-@router.post("", response_model=WorkerOnboardingResponse, status_code=status.HTTP_201_CREATED)
-def onboard_worker(payload: WorkerCreate, db: Session = Depends(get_db)) -> WorkerOnboardingResponse:
-    """Create a new worker profile and issue a scoped session token."""
+@local_router.post("", response_model=WorkerOnboardingResponse, status_code=status.HTTP_201_CREATED)
+def onboard_worker(
+    payload: WorkerCreate, request: Request, db: Session = Depends(get_db)
+) -> WorkerOnboardingResponse:
+    """Create an isolated local test profile, separate from the shared personas."""
+    if payload.external_auth_id.startswith("demo-"):
+        raise HTTPException(409, "Reserved demo identifier")
     existing = db.scalar(
         select(Worker).where(Worker.external_auth_id == payload.external_auth_id)
     )
@@ -38,7 +43,7 @@ def onboard_worker(payload: WorkerCreate, db: Session = Depends(get_db)) -> Work
         name=payload.name,
         external_auth_id=payload.external_auth_id,
         preferred_language=payload.preferred_language,
-        is_synthetic=False,
+        is_synthetic=True,
     )
     db.add(worker)
     db.flush()
@@ -65,14 +70,14 @@ def onboard_worker(payload: WorkerCreate, db: Session = Depends(get_db)) -> Work
         resource_id=str(worker.id),
         event_metadata={"preferred_language": worker.preferred_language},
     )
-    db.commit()
-
+    settings = request.app.state.settings
+    token = session_token(start_session(db, worker, settings), settings)
     loaded = db.scalar(
         select(Worker)
         .options(selectinload(Worker.categories))
         .where(Worker.id == worker.id)
     )
-    token = create_worker_token(worker.id)
+    db.commit()
     return WorkerOnboardingResponse(
         worker=WorkerOut.model_validate(loaded),
         access_token=token,

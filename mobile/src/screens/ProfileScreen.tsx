@@ -440,6 +440,15 @@ export function ProfileScreen({
                     {g.disputed_amount ? `₹${formatInr(g.disputed_amount)} · ` : ""}
                     {g.sla_window}
                   </Text>
+                  {g.settlement_id && <>
+                    <Text selectable style={styles.metaText}>{g.description}</Text>
+                    <Text style={styles.metaText}>{g.next_authorized_contact}</Text>
+                    {g.settlement_evidence && <Text selectable style={styles.metaText}>
+                      {"Earning " + g.settlement_evidence.earning_id.slice(0, 8)}
+                      {" · Receipts " + (g.settlement_evidence.receipt_ids.map(id => id.slice(0, 8)).join(", ") || "none")}
+                      {" · Reversals " + (g.settlement_evidence.reversal_ids.map(id => id.slice(0, 8)).join(", ") || "none")}
+                    </Text>}
+                  </>}
                 </View>
                 {g.status !== "resolved" && (
                   <Pressable
