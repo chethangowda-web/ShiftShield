@@ -23,6 +23,7 @@ from app.models.tables import (
     WorkerCategory,
 )
 from app.services.audit import record_audit_event
+from app.services.ledger import post_records
 
 
 def _dt_days_ago(days: int, hour: int = 19) -> datetime:
@@ -32,6 +33,9 @@ def _dt_days_ago(days: int, hour: int = 19) -> datetime:
 
 def _date_days_ahead(days: int) -> date:
     return date.today() + timedelta(days=days)
+
+
+DEMO_IDS = ("demo-ravi", "demo-meera", "demo-arjun")
 
 
 def seed_synthetic_profiles(db: Session) -> list[Worker]:
@@ -153,7 +157,8 @@ def seed_synthetic_profiles(db: Session) -> list[Worker]:
             select(Worker).where(Worker.external_auth_id == spec["external_auth_id"])
         )
         if existing is not None:
-            seeded_workers.append(existing)
+            if existing.is_synthetic:
+                seeded_workers.append(existing)
             continue
 
         worker = Worker(
@@ -197,8 +202,9 @@ def seed_synthetic_profiles(db: Session) -> list[Worker]:
                 )
             )
 
+        records = []
         for src_idx, days_ago, ref_id, gross, inc, tip, ded, ver_status, prov in spec["earnings"]:
-            db.add(
+            records.append(
                 Earning(
                     worker_id=worker.id,
                     source_id=sources[src_idx].id,
@@ -217,7 +223,7 @@ def seed_synthetic_profiles(db: Session) -> list[Worker]:
             )
 
         for cat, amt, exp_type, days_ago, desc in spec["expenses"]:
-            db.add(
+            records.append(
                 Expense(
                     worker_id=worker.id,
                     category=cat,
@@ -231,6 +237,7 @@ def seed_synthetic_profiles(db: Session) -> list[Worker]:
                 )
             )
 
+        post_records(db, worker, records, recorded_via="demo_seed")
         for title, cat, amt, days_ahead, freq, essential in spec["obligations"]:
             db.add(
                 Obligation(

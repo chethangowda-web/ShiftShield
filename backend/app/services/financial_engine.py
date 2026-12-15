@@ -4,12 +4,15 @@ All financial arithmetic uses Decimal (never float) and explicit currency checks
 """
 
 from collections import defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 import uuid
 
 from app.schemas.financial_summary import (
+    ActivityValue,
+    RecordedActivity,
     CashFlowEstimate,
     CashFlowLineItem,
     ExpenseCategoryBreakdown,
@@ -282,6 +285,98 @@ def calculate_net_earnings_summary(
         assumptions=assumptions,
         warnings=warnings,
         is_synthetic_profile=is_synthetic_profile,
+    )
+
+
+CASH_ADJUSTMENT_TYPES = frozenset({"refund", "reversal", "loan_proceeds", "loan_repayment"})
+
+
+@dataclass(frozen=True)
+class ActivityPosting:
+    economic_type: str
+    direction: str
+    amount: Decimal
+    currency: str
+    expense_type: str | None
+    deduction_amount: Decimal
+    incentive_amount: Decimal
+    tip_amount: Decimal
+
+
+def activity_contributions(posting: ActivityPosting) -> dict[str, Decimal]:
+    """Give each canonical event one role in each independent measure."""
+    amount = posting.amount
+    kind = posting.economic_type
+    if kind == "earning":
+        fees = posting.deduction_amount
+        result = {"earned_income": amount, "net_work_earnings": amount - fees}
+        if fees:
+            result["work_costs"] = fees
+        return result
+    if kind == "payout_receipt":
+        return {"received_cash": amount, "remaining_recorded_cash": amount}
+    if kind == "expense":
+        result = {"remaining_recorded_cash": -amount}
+        if posting.expense_type == "work_related":
+            result.update(work_costs=amount, net_work_earnings=-amount)
+        elif posting.expense_type == "household":
+            result["personal_spending"] = amount
+        return result
+    if kind in CASH_ADJUSTMENT_TYPES:
+        return {"remaining_recorded_cash": amount if posting.direction == "credit" else -amount}
+    return {}
+
+
+def calculate_recorded_activity(
+    postings: Iterable[ActivityPosting], *, start_date: date, end_date: date, currency: str,
+) -> RecordedActivity:
+    totals: dict[str, Decimal] = defaultdict(Decimal)
+    terms: dict[str, Decimal] = defaultdict(Decimal)
+    signs = set()
+    for posting in postings:
+        _check_currency(posting.currency, currency)
+        for metric, amount in activity_contributions(posting).items():
+            totals[metric] += amount
+            if metric == "remaining_recorded_cash":
+                signs.add("cash_inflows" if amount > 0 else "cash_outflows")
+
+        if posting.economic_type == "earning":
+            terms["base"] += posting.amount - posting.incentive_amount - posting.tip_amount
+            terms["incentives"] += posting.incentive_amount
+            terms["tips"] += posting.tip_amount
+            if posting.deduction_amount:
+                terms["deductions"] += posting.deduction_amount
+        elif posting.economic_type == "expense" and posting.expense_type == "work_related":
+            terms["work_expenses"] += posting.amount
+        elif posting.economic_type in CASH_ADJUSTMENT_TYPES:
+            terms["adjustments"] += posting.amount if posting.direction == "credit" else -posting.amount
+
+    def measure(key, *, available=True):
+        if available and key in totals:
+            return ActivityValue(amount=quantize_money(totals[key]), coverage="recorded_only")
+        return ActivityValue(amount=None, coverage="unknown")
+
+    def breakdown(key):
+        return quantize_money(terms[key]) if key in terms else None
+
+    coverage = {
+        "earned_income": "earned_income" in totals,
+        "receipts": "received_cash" in totals,
+        "work_expenses": "work_expenses" in terms,
+        "personal_expenses": "personal_spending" in totals,
+        "cash_inflows": "cash_inflows" in signs,
+        "cash_outflows": "cash_outflows" in signs,
+    }
+    return RecordedActivity(
+        start_date=start_date, end_date=end_date, currency=currency,
+        earned_income=measure("earned_income"), received_cash=measure("received_cash"),
+        work_costs=measure("work_costs"), personal_spending=measure("personal_spending"),
+        net_work_earnings=measure("net_work_earnings", available=coverage["earned_income"] and "work_costs" in totals),
+        remaining_recorded_cash=measure("remaining_recorded_cash", available=len(signs) == 2),
+        base_earnings=breakdown("base"), incentives=breakdown("incentives"), tips=breakdown("tips"),
+        recorded_platform_deductions=breakdown("deductions"), recorded_work_expenses=breakdown("work_expenses"),
+        cash_adjustments=breakdown("adjustments"),
+        missing_inputs=[name for name, available in coverage.items() if not available],
     )
 
 

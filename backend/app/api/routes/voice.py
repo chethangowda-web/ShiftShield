@@ -1,13 +1,12 @@
 """Voice utterance and speech provider status endpoints."""
 
-from decimal import Decimal
-
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_worker
 from app.core.database import get_db
 from app.models.tables import Worker
+from app.schemas.common import NonNegativeMoney
 from app.schemas.copilot import (
     CopilotIntent,
     CopilotQueryRequest,
@@ -87,9 +86,9 @@ def process_voice_utterance(
 @router.post("/audio", response_model=VoiceUtteranceResponse)
 async def process_voice_audio(
     file: UploadFile = File(...),
-    language_hint: str | None = Form(default=None),
-    available_cash: Decimal | None = Form(default=None),
-    expected_income: Decimal | None = Form(default=None),
+    language_hint: str | None = Form(default=None, min_length=2, max_length=32),
+    available_cash: NonNegativeMoney | None = Form(default=None),
+    expected_income: NonNegativeMoney | None = Form(default=None),
     current_worker: Worker = Depends(get_current_worker),
     db: Session = Depends(get_db),
 ) -> VoiceUtteranceResponse:

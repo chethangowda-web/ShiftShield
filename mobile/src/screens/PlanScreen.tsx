@@ -1,3 +1,5 @@
+import { initialPlan, matchingPlan, type PlanInputs } from "../planning";
+import { OpportunityPanel } from "./OpportunityPanel";
 import React, { useEffect, useState } from "react";
 import {
   Pressable,
@@ -24,7 +26,6 @@ import { getStrings, localizeDynamicText } from "../i18n/translations";
 import { colors, formatInr, radii, spacing } from "../theme/tokens";
 import {
   DigitalTwinResponse,
-  FinancialTrendsResponse,
   NetEarningsSummary,
   Obligation,
   SafeToSpendResponse,
@@ -33,8 +34,8 @@ import {
 } from "../types/api";
 
 interface Props {
+  opportunityToken: string;
   summary?: NetEarningsSummary | null;
-  trends?: FinancialTrendsResponse | null;
   defaultHorizonDays?: number;
   obligations: Obligation[];
   reserves: SavingsGoal[];
@@ -44,11 +45,7 @@ interface Props {
   initialSubTab?: "safe" | "whatif" | "twin" | "bills";
   prefillDropPct?: string;
   language?: string;
-  onCalculateSafeToSpend: (payload: {
-    available_funds: string;
-    expected_income: string;
-    period_days: number;
-  }) => Promise<void>;
+  onCalculateSafeToSpend: (payload: PlanInputs) => Promise<void>;
   onSimulateScenario: (payload: {
     available_cash: string;
     baseline_expected_income: string;
@@ -84,12 +81,12 @@ interface Props {
 }
 
 export function PlanScreen({
+  opportunityToken,
   summary,
-  trends,
   defaultHorizonDays = 14,
   obligations,
   reserves,
-  safeToSpend,
+  safeToSpend: result,
   scenarioResult,
   digitalTwin,
   initialSubTab = "safe",
@@ -124,45 +121,21 @@ export function PlanScreen({
   const [newReserveName, setNewReserveName] = useState("");
   const [newReserveTarget, setNewReserveTarget] = useState("");
 
-  // Shared baseline inputs derived live from recorded ledger (updated when user customizes)
-  const liveCashStr = summary
-    ? Math.max(
-        0,
-        (parseFloat(summary.net_work_earnings) || 0) -
-          (parseFloat(summary.recorded_household_expenses) || 0) -
-          (parseFloat(summary.recorded_financial_obligations_paid) || 0) -
-          (parseFloat(summary.recorded_other_expenses) || 0)
-      ).toFixed(0)
-    : "0";
-  const liveExpected7dStr = trends?.points?.length
-    ? Math.round(
-        trends.points
-          .slice(-7)
-          .reduce((acc, p) => acc + Math.max(0, parseFloat(p.net_work_earnings) || 0), 0)
-      ).toString()
-    : "3000";
-
-  const [availableFunds, setAvailableFunds] = useState(liveCashStr);
-  const [expectedIncome, setExpectedIncome] = useState(liveExpected7dStr);
-  const [periodDays, setPeriodDays] = useState(String(defaultHorizonDays));
+  const [draft, setDraft] = useState<PlanInputs | null>(null);
+  const inputs = draft ?? result ?? (summary ? initialPlan(summary, defaultHorizonDays) : {
+    available_funds: "0.00", expected_income: "0.00", period_days: defaultHorizonDays,
+  });
+  const { available_funds: availableFunds, expected_income: expectedIncome, period_days: parsedDays } = inputs;
+  const periodDays = String(parsedDays);
+  const safeToSpend = matchingPlan(inputs, result);
+  const plan = { available_funds: availableFunds, expected_income: expectedIncome, period_days: parsedDays };
+  const edit = (change: Partial<PlanInputs>) => setDraft({ ...plan, ...change });
 
   // What-If modifiers
   const [incomeDropPct, setIncomeDropPct] = useState(prefillDropPct || "35");
   const [daysOff, setDaysOff] = useState("0");
   const [unexpectedExpense, setUnexpectedExpense] = useState("0");
   const [delayedPayout, setDelayedPayout] = useState("0");
-
-  useEffect(() => {
-    setAvailableFunds(liveCashStr);
-  }, [liveCashStr]);
-
-  useEffect(() => {
-    setExpectedIncome(liveExpected7dStr);
-  }, [liveExpected7dStr]);
-
-  useEffect(() => {
-    setPeriodDays(String(defaultHorizonDays));
-  }, [defaultHorizonDays]);
 
   useEffect(() => {
     setSubTab(initialSubTab);
@@ -174,15 +147,7 @@ export function PlanScreen({
     }
   }, [prefillDropPct]);
 
-  const parsedDays = Math.min(90, Math.max(1, parseInt(periodDays, 10) || 7));
-
-  const handleCalculate = async () => {
-    await onCalculateSafeToSpend({
-      available_funds: availableFunds.trim() || "0",
-      expected_income: expectedIncome.trim() || "0",
-      period_days: parsedDays,
-    });
-  };
+  const handleCalculate = () => onCalculateSafeToSpend(plan);
 
   const handleRunScenario = async () => {
     const parsedDaysOff = Math.min(parsedDays, Math.max(0, parseInt(daysOff, 10) || 0));
@@ -284,6 +249,7 @@ export function PlanScreen({
         ))}
       </View>
 
+      {subTab === "safe" && <OpportunityPanel key={opportunityToken} token={opportunityToken} />}
       {subTab === "safe" && (
         <>
           <SectionCard>
@@ -292,24 +258,18 @@ export function PlanScreen({
                 <Text style={styles.mintSpendLabel}>
                   {safeToSpend?.is_shortfall ? t.shortfallLabel : t.availableToSpend} ({periodDays}d)
                 </Text>
-                <CountUpAmount
-                  value={
-                    safeToSpend
-                      ? safeToSpend.is_shortfall
-                        ? safeToSpend.estimated_shortfall
-                        : safeToSpend.estimated_safe_to_spend
-                      : availableFunds
-                  }
+                {safeToSpend && <CountUpAmount
+                  value={safeToSpend.is_shortfall ? safeToSpend.estimated_shortfall : safeToSpend.estimated_safe_to_spend}
                   prefix={safeToSpend?.is_shortfall ? "-₹ " : "₹ "}
                   style={[
                     styles.mintSpendAmount,
                     safeToSpend?.is_shortfall && { color: colors.coral },
                   ]}
-                />
+                />}
                 <Text style={styles.mintSpendSub}>
                   {safeToSpend
-                    ? `${t.cash} ₹${formatInr(safeToSpend.available_funds).replace(".00", "")} - ${t.tabBills} ₹${formatInr(safeToSpend.known_essential_expenses).replace(".00", "")} - Reserve ₹${formatInr(safeToSpend.chosen_reserve).replace(".00", "")}`
-                    : t.customize}
+                    ? `${t.cash} ₹${formatInr(safeToSpend.available_funds)} + ${t.earn} ₹${formatInr(safeToSpend.expected_income)} - ${t.tabBills} ₹${formatInr(safeToSpend.known_essential_expenses)} - Reserve ₹${formatInr(safeToSpend.chosen_reserve)}`
+                    : t.recalculate}
                 </Text>
               </View>
               <View style={styles.walletCircle}>
@@ -334,18 +294,18 @@ export function PlanScreen({
                     <QuickChip
                       key={val}
                       label={`${t.cash} ₹${formatInr(val).replace(".00", "")}`}
-                      selected={availableFunds === val}
-                      onPress={() => setAvailableFunds(val)}
+                      selected={availableFunds === val + ".00"}
+                      onPress={() => edit({ available_funds: val + ".00" })}
                     />
                   ))}
                 </View>
                 <View style={styles.chipWrap}>
-                  {["2000", "3000", "4500", "6500"].map((val) => (
+                  {["0", "2000", "3000", "4500", "6500"].map((val) => (
                     <QuickChip
                       key={val}
                       label={`${t.earn} ₹${formatInr(val).replace(".00", "")}`}
-                      selected={expectedIncome === val}
-                      onPress={() => setExpectedIncome(val)}
+                      selected={expectedIncome === val + ".00"}
+                      onPress={() => edit({ expected_income: val + ".00" })}
                     />
                   ))}
                 </View>
@@ -355,7 +315,7 @@ export function PlanScreen({
                       key={d}
                       label={`${d} ${t.days}`}
                       selected={periodDays === d}
-                      onPress={() => setPeriodDays(d)}
+                      onPress={() => edit({ period_days: Number(d) })}
                     />
                   ))}
                 </View>
@@ -409,6 +369,9 @@ export function PlanScreen({
             <StatusPill label={t.liveSimulator} tone="info" />
           </View>
           <Text style={styles.helperText}>{t.whatIfHelper}</Text>
+          <Text style={styles.metaText}>
+            {t.cash} ₹{availableFunds} · {t.earn} ₹{expectedIncome} ({periodDays}d)
+          </Text>
 
           {[
             {

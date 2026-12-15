@@ -1,19 +1,26 @@
 """Deterministic financial summary, cash-flow, safe-to-spend, trends, and export endpoints."""
 
 import csv
-from datetime import datetime, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 import io
+from itertools import islice
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import select
+from sqlalchemy import and_, case, or_, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.api.deps import get_current_worker
 from app.core.database import get_db
+from app.models.ledger import CanonicalTransaction as Transaction
+from app.models.ledger_backfill_v1 import KOLKATA, utc
 from app.models.tables import Earning, Expense, Obligation, SavingsGoal, Worker
 from app.schemas.common import DataProvenance
 from app.schemas.financial_summary import (
+    ActivityEntry,
+    ActivityMetric,
+    RecordedActivity,
     CashFlowEstimate,
     FinancialTrendsResponse,
     NetEarningsSummary,
@@ -22,6 +29,10 @@ from app.schemas.financial_summary import (
     SummaryExportResponse,
 )
 from app.services.financial_engine import (
+    ActivityPosting,
+    activity_contributions,
+    calculate_recorded_activity,
+    quantize_money,
     DatedEarningInput,
     DatedExpenseInput,
     DetailedObligationInput,
@@ -37,6 +48,68 @@ from app.services.financial_engine import (
 )
 
 router = APIRouter(prefix="/summary", tags=["financial-summary"])
+
+
+def activity_rows(db, worker, start_date, end_date, currency):
+    # Earnings and expenses follow their local occurrence dates. Receipts follow
+    # the arrival of cash even where the source has a different occurrence date.
+    if start_date == date.min or end_date == date.max or not 0 <= (end_date - start_date).days <= 365:
+        raise HTTPException(422, "Select an ordered period of at most 366 calendar days")
+    first = utc(datetime.combine(start_date, time.min, KOLKATA))
+    after = utc(datetime.combine(end_date + timedelta(days=1), time.min, KOLKATA))
+    receipt = Transaction.economic_type == "payout_receipt"
+    clock = case((receipt, Transaction.received_at), else_=Transaction.occurred_at)
+    query = select(Transaction).where(
+        Transaction.worker_id == worker.id, Transaction.currency == currency, Transaction.status == "posted",
+        Transaction.provenance.not_in(("estimated", "hypothetical")),
+        or_(
+            and_(receipt, Transaction.received_at >= first, Transaction.received_at < after),
+            and_(~receipt, Transaction.effective_date.between(start_date, end_date)),
+        ),
+    ).order_by(clock.desc(), Transaction.id).execution_options(yield_per=200)
+    return db.scalars(query)
+
+
+def activity_posting(row):
+    return ActivityPosting(
+        row.economic_type, row.direction, row.amount, row.currency, row.expense_type,
+        row.deduction_amount, row.incentive_amount, row.tip_amount,
+    )
+
+
+ActivityCurrency = Annotated[str, Query(pattern=r"^[A-Za-z]{3}$")]
+
+
+@router.get("/recorded-activity")
+def recorded_activity(
+    start_date: date, end_date: date,
+    worker: Annotated[Worker, Depends(get_current_worker)], db: Annotated[Session, Depends(get_db)],
+    currency: ActivityCurrency = "INR",
+) -> RecordedActivity:
+    currency = currency.upper()
+    with activity_rows(db, worker, start_date, end_date, currency) as rows:
+        return calculate_recorded_activity(
+            (activity_posting(row) for row in rows), start_date=start_date, end_date=end_date, currency=currency,
+        )
+
+
+@router.get("/recorded-activity/transactions")
+def activity_transactions(
+    start_date: date, end_date: date, metric: ActivityMetric,
+    worker: Annotated[Worker, Depends(get_current_worker)], db: Annotated[Session, Depends(get_db)],
+    currency: ActivityCurrency = "INR", limit: Annotated[int, Query(ge=1, le=100)] = 25,
+    offset: Annotated[int, Query(ge=0, le=100000)] = 0,
+) -> list[ActivityEntry]:
+    def contributions(rows):
+        for row in rows:
+            amount = activity_contributions(activity_posting(row)).get(metric)
+            if amount is not None:
+                day = utc(row.received_at).astimezone(KOLKATA).date() if row.economic_type == "payout_receipt" else row.effective_date
+                yield ActivityEntry(transaction_id=row.id, date=day, economic_type=row.economic_type,
+                                    category=row.category, contribution=quantize_money(amount))
+
+    with activity_rows(db, worker, start_date, end_date, currency.upper()) as rows:
+        return list(islice(contributions(rows), offset, offset + limit))
 
 
 @router.get("/net-earnings", response_model=NetEarningsSummary)

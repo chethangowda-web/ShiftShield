@@ -9,7 +9,7 @@
 [![Expo & React Native](https://img.shields.io/badge/Frontend-Expo%20%7C%20React%20Native-002E6E?style=flat-square&logo=expo&logoColor=white)](https://expo.dev/)
 [![LangGraph](https://img.shields.io/badge/AI%20Orchestration-LangGraph-1C3C3C?style=flat-square)](https://www.langchain.com/langgraph)
 [![Sarvam AI](https://img.shields.io/badge/Speech-Sarvam%20AI-00BAF2?style=flat-square)](https://www.sarvam.ai/)
-[![Pytest](https://img.shields.io/badge/Tests-43%20Passing-16A34A?style=flat-square)](.github/workflows/ci.yml)
+[![CI](https://img.shields.io/badge/Verification-CI-16A34A?style=flat-square)](.github/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue?style=flat-square)](LICENSE)
 
 </div>
@@ -39,6 +39,26 @@ Gig workers across Swiggy, Zomato, Uber, Ola, Rapido, Zepto, Blinkit, and Porter
 | 💳 **Paytm Partner Adapter (Sandbox)** | Pluggable payout & incentive adapter defaulting to `MockPayoutProvider` sandbox state transitions until authorized production credentials exist. | [`paytm.py`](backend/app/integrations/paytm.py) |
 
 ---
+
+For the physical Android QA workflow, open the generated `mobile/android` project in Android Studio and use the USB startup scripts. [Android Studio setup](docs/qa/ANDROID_STUDIO_SETUP.md) · [Phone test matrix](docs/qa/FEATURE_TEST_MATRIX.md)
+
+Use **Income → Scan** for selected receipts and delivery settlement statements. [Shared documents and review](docs/SHARED_DOCUMENTS.md)
+
+Open **Plan → GigFinder** to review your recorded historical estimates and compare synthetic offers using expected costs, waiting and switching time. [Phase 14 GigFinder](docs/GIGFINDER.md)
+
+Confirm work sessions and compare your own platform history in **Income → Overview**. [Phase 13 work sessions and historical profitability](docs/PROFITABILITY.md)
+
+Track expected payouts in **Income → Overview → Review settlements** and compare posted receipts against the schedule. [Phase 12 settlements and complaint drafts](docs/SETTLEMENTS.md)
+
+Select a Home activity card to review its contributing transactions, dates and coverage. [Phase 11 earnings and recorded cash](docs/RECORDED_ACTIVITY.md)
+
+Use **Income → Overview → Review ledger evidence** to see posted amounts, redacted source records, trust and audit history. [Phase 10 TrustLedger](docs/TRUST_LEDGER.md)
+
+Use **Income → Inbox → Review matches** to compare notifications, correct a posting or allocate a received payment across earnings. [Phase 09 reconciliation](docs/RECONCILIATION.md) · [Completion report](docs/phases/PHASE_09_REPORT.md)
+
+Use **Show evidence** and **Correct classification** in Inbox to review imported financial fields. [Phase 08 extraction and evaluation](docs/FINANCIAL_EXTRACTION.md) · [Completion report](docs/phases/PHASE_08_REPORT.md)
+
+Use **Income → Inbox** to review fictional bank statements and exercise the offline Account Aggregator simulation. [Bank statements and consent](docs/BANK_AND_AA.md)
 
 ## 🏗️ Architecture
 
@@ -78,7 +98,7 @@ ShiftShield/
 │   │   ├── models/                 # Relational tables for workers, ledgers, alerts, consent, audit
 │   │   ├── schemas/                # Strict Pydantic request/response contracts
 │   │   └── services/               # LangGraph copilot, Decimal engine, Digital Twin, Voice, ScamShield
-│   ├── tests/                      # 14 test files (43 passing tests)
+│   ├── tests/                      # Financial, access, migration and connector checks
 │   └── requirements.txt
 ├── mobile/
 │   ├── assets/                     # Gig worker hero illustrations & avatar assets
@@ -102,7 +122,7 @@ ShiftShield/
 
 ### Prerequisites
 - **Python 3.12+**
-- **Node.js 20+** and **npm**
+- **Node.js 22.24.0** with npm 10.9.4 is the baseline. Run `nvm use` inside `mobile` with a compatible version manager. CI also checks Node 24.13.0. Supported ranges are in [package.json](mobile/package.json).
 - *(Optional)* **Docker** for PostgreSQL + Redis (`docker compose up -d`)
 
 ### 1. Environment Configuration
@@ -138,7 +158,7 @@ Interactive API docs will be available at **http://127.0.0.1:8002/docs**.
 
 ```powershell
 cd mobile
-npm install
+npm ci
 npm run web
 ```
 
@@ -151,18 +171,21 @@ npm run web
 All automated checks match [`.github/workflows/ci.yml`](.github/workflows/ci.yml):
 
 ```powershell
-# Backend Alembic migration check + Pytest suite (43 tests)
+# Backend Alembic migration check + Pytest suite
 cd backend
 .\.venv\Scripts\alembic.exe upgrade head
-.\.venv\Scripts\python.exe -m pytest -v
+.\.venv\Scripts\python.exe -m pytest -v -W error
 
 # Mobile TypeScript check + Expo web production export
 cd ..\mobile
+npm test
 npm run typecheck
 npx expo export --platform web
 ```
 
 ---
+
+See the [Phase 05.1 verification report](docs/phases/PHASE_05_1_REPORT.md) for the disposable PostgreSQL test setup and [known issues](docs/KNOWN_ISSUES.md) for remaining limits.
 
 ## 🔒 Security & Honest Boundaries
 

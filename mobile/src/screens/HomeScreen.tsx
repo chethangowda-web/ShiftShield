@@ -4,7 +4,6 @@ import { Image, Pressable, ScrollView, StyleSheet, Text, View } from "react-nati
 import {
   AnimatedEntrance,
   AnimatedProgressBar,
-  CountUpAmount,
   PulseDot,
   SparklineTrendChart,
   SpringPressable,
@@ -15,6 +14,8 @@ import {
   WalletVectorIcon,
 } from "../components/PaytmBrandLogo";
 import { SectionCard, StatusPill } from "../components/QuickPrimitives";
+import { ActivityCards, activityMoney, recentActivityPeriod, useRecordedActivity } from "./RecordedActivity";
+import type { ActivityFilter } from "../types/api";
 import { getStrings, localizeDynamicText } from "../i18n/translations";
 import { colors, formatInr, getWorkerGreeting, radii, spacing } from "../theme/tokens";
 import {
@@ -31,6 +32,8 @@ const WORKER_AVATAR = require("../../assets/worker-avatar.jpg");
 
 interface Props {
   summary: NetEarningsSummary | null;
+  token: string;
+  onOpenActivity: (filter: ActivityFilter) => void;
   safeToSpend?: SafeToSpendResponse | null;
   reserves?: SavingsGoal[];
   incomeShock: IncomeShockAnalysis | null;
@@ -48,6 +51,8 @@ interface Props {
 
 export function HomeScreen({
   summary,
+  token,
+  onOpenActivity,
   safeToSpend,
   reserves = [],
   incomeShock,
@@ -62,6 +67,8 @@ export function HomeScreen({
 }: Props) {
   const [showMoreDetails, setShowMoreDetails] = useState(false);
   const t = getStrings(language).home;
+  const [period] = useState(recentActivityPeriod);
+  const activity = useRecordedActivity(token, period);
 
   if (!summary) {
     return (
@@ -72,21 +79,8 @@ export function HomeScreen({
     );
   }
 
-  const netTotal = parseFloat(summary.net_work_earnings) || 0;
-  const householdSpent = parseFloat(summary.recorded_household_expenses) || 0;
-  const paidObligations = parseFloat(summary.recorded_financial_obligations_paid) || 0;
-  const otherSpent = parseFloat(summary.recorded_other_expenses) || 0;
-  const upcomingBills = parseFloat(summary.upcoming_essential_obligations) || 0;
-  const reserveTarget = parseFloat(summary.reserve_target_total) || 0;
-  const fallbackSafeEst = Math.max(
-    0,
-    netTotal - householdSpent - paidObligations - otherSpent - upcomingBills - reserveTarget
-  );
   const quickSafeIsShortfall = safeToSpend?.is_shortfall ?? false;
-  const quickSafeEst = safeToSpend
-    ? parseFloat(safeToSpend.is_shortfall ? safeToSpend.estimated_shortfall : safeToSpend.estimated_safe_to_spend) || 0
-    : fallbackSafeEst;
-  const platformFees = parseFloat(summary.platform_deductions) || 0;
+  const quickSafeEst = quickSafeIsShortfall ? safeToSpend?.estimated_shortfall : safeToSpend?.estimated_safe_to_spend;
 
   const totalReserveSaved = reserves.reduce((acc, r) => acc + (parseFloat(r.current_amount) || 0), 0);
   const totalReserveGoal = reserves.reduce((acc, r) => acc + (parseFloat(r.target_amount) || 0), 0);
@@ -126,10 +120,11 @@ export function HomeScreen({
 
       {/* Mockup Screen 2 Deep Navy Net Earnings Hero Card with Smooth Cyan Bezier Curve */}
       <AnimatedEntrance delay={45} distance={14}>
-        <View style={styles.heroCard}>
+        <Pressable style={styles.heroCard} accessibilityRole="button" accessibilityLabel="Net work earnings"
+          disabled={!activity.data} onPress={() => onOpenActivity({ ...period, metric: "net_work_earnings" })}>
           <View style={styles.heroGlowCyan} />
           <View style={styles.heroTopRow}>
-            <Text style={styles.heroEyebrow}>{t.netEarnings}</Text>
+            <Text style={styles.heroEyebrow}>Net work earnings</Text>
             <View style={styles.deltaPill}>
               <Text style={styles.deltaText}>
                 {incomeShock?.percentage_change
@@ -139,21 +134,21 @@ export function HomeScreen({
             </View>
           </View>
 
-          <CountUpAmount value={summary.net_work_earnings} prefix="₹" style={styles.heroAmount} />
-          <Text style={styles.heroSubLine}>
-            {t.gross} ₹{formatInr(summary.gross_recorded_income).replace(".00", "")}
-            {platformFees > 0
-              ? `  •  -₹${formatInr(summary.platform_deductions).replace(".00", "")} fees`
-              : ""}
-            {`  •  -${t.workCosts} ₹${formatInr(summary.recorded_work_expenses).replace(".00", "")}`}
+          <Text style={styles.heroAmount}>
+            {activity.data ? activityMoney(activity.data.net_work_earnings.amount) : activity.error ? "Unavailable" : "Loading…"}
           </Text>
-
+          <Text style={styles.heroSubLine}>
+            {activity.data?.missing_inputs.includes("work_expenses") ? "Work expenses unknown" : "After recorded work costs"}
+          </Text>
           <View style={{ marginTop: 6 }}>
+            <Text style={styles.heroSubLine}>Recent recorded earnings trend</Text>
             <SparklineTrendChart values={sparkValues} lineColor="#00BAF2" height={64} />
           </View>
-        </View>
+        </Pressable>
       </AnimatedEntrance>
 
+      {activity.data && <ActivityCards data={activity.data} onOpen={onOpenActivity} />}
+      {activity.error && <Text accessibilityLiveRegion="polite">{activity.error}</Text>}
       {/* Mockup Screen 2: Safe to Spend & Financial Health 2-Column Tiles */}
       <AnimatedEntrance delay={90} distance={12}>
         <View style={styles.twoCol}>
@@ -170,8 +165,7 @@ export function HomeScreen({
                     quickSafeIsShortfall && { color: colors.coral },
                   ]}
                 >
-                  {quickSafeIsShortfall ? "-₹" : "₹"}
-                  {formatInr(quickSafeEst).replace(".00", "")}
+                  {quickSafeEst ? (quickSafeIsShortfall ? "-₹" : "₹") + formatInr(quickSafeEst).replace(".00", "") : "—"}
                 </Text>
               </View>
             </SpringPressable>

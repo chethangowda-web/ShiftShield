@@ -3,6 +3,7 @@
 from datetime import date, datetime
 from decimal import Decimal
 import uuid
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -54,36 +55,6 @@ class NetEarningsSummary(BaseModel):
     assumptions: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     is_synthetic_profile: bool = False
-
-
-class FinancialTrendPoint(BaseModel):
-    date: date
-    label: str
-    gross_recorded_income: Decimal
-    platform_deductions: Decimal
-    work_expenses: Decimal
-    household_expenses: Decimal
-    net_work_earnings: Decimal
-
-
-class FinancialTrendsResponse(BaseModel):
-    worker_id: uuid.UUID
-    currency: str
-    days: int
-    points: list[FinancialTrendPoint] = Field(default_factory=list)
-    formula_note: str = "Daily net work earnings = gross recorded income - platform deductions - recorded work expenses"
-    warnings: list[str] = Field(default_factory=list)
-
-
-class SummaryExportResponse(BaseModel):
-    worker_id: uuid.UUID
-    worker_name: str
-    generated_at: datetime
-    currency: str
-    is_synthetic_profile: bool
-    plain_text_report: str
-    csv_report: str
-    summary: NetEarningsSummary
 
 
 class CashFlowLineItem(BaseModel):
@@ -178,3 +149,43 @@ class SummaryExportResponse(BaseModel):
     csv_report: str
     summary: NetEarningsSummary
 
+
+
+ActivityMetric = Literal[
+    "earned_income", "received_cash", "work_costs", "net_work_earnings",
+    "personal_spending", "remaining_recorded_cash",
+]
+
+
+class ActivityValue(BaseModel):
+    amount: Decimal | None
+    coverage: Literal["recorded_only", "unknown"]
+
+
+class RecordedActivity(BaseModel):
+    start_date: date
+    end_date: date
+    timezone: Literal["Asia/Kolkata"] = "Asia/Kolkata"
+    currency: str
+    earned_income: ActivityValue
+    received_cash: ActivityValue
+    work_costs: ActivityValue
+    net_work_earnings: ActivityValue
+    personal_spending: ActivityValue
+    remaining_recorded_cash: ActivityValue
+    base_earnings: Decimal | None
+    incentives: Decimal | None
+    tips: Decimal | None
+    recorded_platform_deductions: Decimal | None
+    recorded_work_expenses: Decimal | None
+    cash_adjustments: Decimal | None
+    missing_inputs: list[Literal["earned_income", "receipts", "work_expenses",
+                                 "personal_expenses", "cash_inflows", "cash_outflows"]]
+
+
+class ActivityEntry(BaseModel):
+    transaction_id: uuid.UUID
+    date: date
+    economic_type: str
+    category: str | None
+    contribution: Decimal

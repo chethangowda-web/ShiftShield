@@ -17,6 +17,7 @@ class CsvImportPreviewRequest(BaseModel):
 
 class CsvPreviewRow(BaseModel):
     row_number: int
+    bonus_amount: Decimal | None = None
     status: str  # ready, duplicate, invalid
     reason: str | None = None
     reference_id: str | None = None
@@ -35,6 +36,7 @@ class CsvImportPreviewResponse(BaseModel):
     source_id: uuid.UUID
     source_name: str
     total_rows: int
+    review_count: int = 0
     ready_count: int
     duplicate_count: int
     invalid_count: int
@@ -45,6 +47,7 @@ class CsvImportPreviewResponse(BaseModel):
 
 
 class CsvImportCommitRequest(BaseModel):
+    connection_id: uuid.UUID | None = None
     source_id: uuid.UUID
     csv_content: str = Field(min_length=1, max_length=1_000_000)
     default_currency: CurrencyCode = "INR"

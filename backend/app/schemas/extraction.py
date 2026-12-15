@@ -1,9 +1,10 @@
 """Schemas for receipt and earnings screenshot extraction with confidence scores."""
 
 from decimal import Decimal
+from typing import Literal
 import uuid
 
-from pydantic import BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, Field
 
 from app.schemas.copilot import ProposedEarningEntry, ProposedExpenseEntry
 
@@ -18,7 +19,26 @@ class ExtractedTransactionPreview(BaseModel):
     expense: ProposedExpenseEntry | None = None
 
 
+class SettlementPreview(BaseModel):
+    base_earnings: Decimal | None = None
+    incentives: Decimal | None = None
+    bonuses: Decimal | None = None
+    tips: Decimal | None = None
+    deductions: Decimal | None = None
+    expected_payout: Decimal | None = None
+    expected_payout_at: AwareDatetime | None = None
+
+
+class DocumentFacts(BaseModel):
+    model_config = {"extra": "forbid"}
+    medium: Literal["pasted", "pdf", "ocr"]
+    merchant: Literal["HPCL", "BPCL", "IOCL", "Shell", "Jio", "Airtel"] | None = None
+
+
 class DocumentExtractionResponse(BaseModel):
+    facts: DocumentFacts | None = None
+    settlement: SettlementPreview | None = None
+    document_id: str | None = None
     document_type: str  # receipt, earnings_screenshot
     extraction_provider: str  # gemini, openai, deterministic_text_parser
     requires_review: bool = True

@@ -111,6 +111,12 @@ class GrievanceCreateRequest(BaseModel):
     provider_reference: str | None = Field(default=None, max_length=80)
 
 
+class SettlementDraftEvidence(BaseModel):
+    earning_id: uuid.UUID
+    receipt_ids: list[uuid.UUID]
+    reversal_ids: list[uuid.UUID]
+
+
 class GrievanceTicketOut(BaseModel):
     ticket_id: str
     worker_id: uuid.UUID
@@ -123,6 +129,9 @@ class GrievanceTicketOut(BaseModel):
     sla_window: str
     next_steps: list[str] = Field(default_factory=list)
     created_at: datetime
+    settlement_id: uuid.UUID | None = None
+    next_authorized_contact: str | None = None
+    settlement_evidence: SettlementDraftEvidence | None = None
 
 
 class BFSIBundlePillar(BaseModel):

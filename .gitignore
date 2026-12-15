@@ -17,10 +17,21 @@ venv/
 *.sqlite3
 
 # Node / React Native / Expo
+/node_modules/
 mobile/node_modules/
 mobile/.expo/
 mobile/dist/
+mobile/android-export/
 mobile/web-build/
+mobile/android/.gradle/
+mobile/android/.kotlin/
+mobile/android/**/build/
+mobile/android/**/.cxx/
+mobile/android/**/local.properties
+mobile/android/**/*.keystore
+mobile/android/**/*.jks
+.qa/
+mobile/ios/
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*

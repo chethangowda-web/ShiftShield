@@ -205,3 +205,17 @@ def test_obligations_edit_cash_flow_and_safe_to_spend_api(client):
     )
     assert Decimal(sts_after.json()["known_essential_expenses"]) == Decimal("1400.00")
     assert Decimal(sts_after.json()["estimated_safe_to_spend"]) == Decimal("5100.00")
+
+
+def test_planning_echoes_inputs_and_accounts_for_each_paisa(client):
+    _, headers, _ = _setup_worker_and_source(client, "plan-paise")
+    url = "/api/v1/summary/safe-to-spend"
+    inputs = {"available_funds": "100.01", "period_days": 14, "chosen_reserve": "100.02"}
+    baseline = client.post(url, headers=headers, json=inputs).json()
+    assert baseline["expected_income"] == "0.00"
+    assert baseline["is_shortfall"] and baseline["estimated_shortfall"] == "0.01"
+    inputs["expected_income"] = "0.03"
+    updated = client.post(url, headers=headers, json=inputs).json()
+    assert inputs.items() <= updated.items()
+    assert updated["estimated_safe_to_spend"] == "0.02"
+    assert not updated["is_shortfall"]

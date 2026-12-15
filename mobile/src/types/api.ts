@@ -11,6 +11,480 @@ export type ExpenseType =
   | "financial_obligation"
   | "other";
 
+// Ledger v1. Monetary amounts stay as decimal strings across the wire.
+export type LedgerProvenance = "manual" | "imported" | "partner_verified" | "estimated" | "hypothetical";
+export type EconomicType =
+  | "earning" | "expense" | "payout_receipt" | "transfer" | "refund"
+  | "reversal" | "loan_proceeds" | "loan_repayment";
+
+export interface ConnectionCreate {
+  schema_version: 1;
+  provider: "synthetic";
+  scope: "fixture_import";
+  consent_id: string;
+}
+
+export interface DataConnection extends Omit<ConnectionCreate, "provider" | "scope"> {
+  provider: "synthetic" | "gmail" | BankChannel;
+  scope: "fixture_import" | "gmail_readonly" | "statement_review" | "aa_deposit_fixture";
+  id: string;
+  status: "active" | "revoked" | "expired";
+  created_at: string;
+  expires_at: string | null;
+  last_synced_at: string | null;
+}
+
+export interface EvidenceImport {
+  schema_version: 1;
+  connection_id: string;
+  external_id: string;
+  economic_type: EconomicType | "unknown";
+  amount: string;
+  currency: "INR";
+  direction: "credit" | "debit";
+  occurred_at: string;
+  source_id?: string | null;
+  category?: string | null;
+  expense_type?: ExpenseType | null;
+  platform?: string | null;
+  reference?: string | null;
+  masked_account?: string | null;
+}
+
+export interface FinancialEvidence {
+  schema_version: 1;
+  id: string;
+  connection_id: string;
+  observed_at: string;
+  provenance: LedgerProvenance;
+  parser_version: string;
+  retain_until: string;
+  sanitized_fields: Record<string, string | Record<string, string | null>>;
+}
+
+export type CorrectionLabel = "gig_payout" | "other_income" | "work_expense" | "personal_expense"
+  | "refund" | "reversal" | "internal_transfer" | "savings_transfer" | "insurance_premium"
+  | "loan_proceeds" | "loan_repayment";
+
+export interface FinancialExtraction {
+  contract: "financial-v1";
+  parser_version: string;
+  classification: string;
+  status: string;
+  direction: "credit" | "debit";
+  amount: string;
+  currency: "INR";
+  occurred_at: string;
+  reference: string | null;
+  counterparty: string | null;
+  platform: string | null;
+  components: {
+    base: string; incentives: string; bonuses: string | null; tips: string; deductions: string;
+    expected_payout: string | null; expected_payout_at: string | null;
+  } | null;
+  provenance: Record<string, string>;
+  confidence_band: "supported" | "review" | "abstain";
+  reasons: string[];
+  corrections: CorrectionLabel[];
+  corrected_label: CorrectionLabel | null;
+  can_suggest: boolean;
+}
+
+export interface TransactionCandidate extends Required<Omit<EvidenceImport, "connection_id" | "external_id">> {
+  extraction?: FinancialExtraction;
+  bank?: BankEvidence | null;
+  breakdown: {
+    gross_amount: string;
+    incentive_amount: string;
+    tip_amount: string;
+    deduction_amount: string;
+    payout_at: string | null;
+    settlement?: SettlementDetails | null;
+  } | null;
+  id: string;
+  evidence_id: string;
+  confidence: string | null;
+  validation_errors: string[];
+  review_state: "pending" | "confirmed" | "rejected";
+  transaction_id: string | null;
+  version: number;
+}
+
+export type BankChannel = "bank_statement" | "aa_fixture";
+
+export interface BankPeriod {
+  from_date: string;
+  to_date: string;
+}
+
+export interface BankAccess {
+  connection: DataConnection;
+  consent_status: "pending" | "granted" | "expired" | "revoked";
+  date_range: BankPeriod;
+  availability: "not_requested" | "partial" | "complete";
+}
+
+export interface BankEvidence {
+  origin: "uploaded_statement" | "simulated_aa";
+  account_key: string;
+  description: string;
+  value_date: string | null;
+  balance: string | null;
+  available_balance: string | null;
+}
+
+export interface StatementPreview {
+  fingerprint: string;
+  masked_account: string;
+  opening_balance: string | null;
+  closing_balance: string | null;
+  total_credits: string;
+  total_debits: string;
+  balance_status: "verified" | "partial" | "inconsistent";
+  issues: string[];
+  rows: Array<Pick<BankEvidence, "description" | "value_date" | "balance" | "available_balance"> & {
+    classification?: string;
+    transaction_date: string;
+    reference: string;
+    amount: string;
+    direction: "debit" | "credit";
+    economic_type: EconomicType | "unknown";
+    expense_type: ExpenseType | null;
+  }>;
+}
+
+export interface CandidateReview {
+  correction?: CorrectionLabel;
+  allow_evaluation?: boolean;
+  schema_version: 1;
+  decision: "confirm" | "reject";
+  version: number;
+}
+
+export type LedgerProjection =
+  | { earning_id: string; expense_id: null }
+  | { earning_id: null; expense_id: string };
+
+export interface CanonicalTransaction {
+  schema_version: 1;
+  id: string;
+  economic_type: EconomicType;
+  direction: "credit" | "debit";
+  amount: string;
+  incentive_amount: string;
+  tip_amount: string;
+  deduction_amount: string;
+  currency: string;
+  source_id: string | null;
+  category: string | null;
+  expense_type: ExpenseType | null;
+  occurred_at: string;
+  effective_date: string;
+  payout_at: string | null;
+  received_at: string | null;
+  created_at: string;
+  mode: "synthetic" | "sandbox" | "live";
+  provenance: LedgerProvenance;
+  verification_status: string;
+  review_state: "legacy" | "confirmed";
+  status: "posted" | "voided";
+  voided_at: string | null;
+  projection: LedgerProjection | null;
+}
+
+export interface LedgerEvidenceTrace {
+  evidence_id: string | null;
+  source: string;
+  source_trust: "worker_reported" | "unverified_alert" | "uploaded_document" | "imported_file" | "simulated" | "historical_record";
+  observed_at: string;
+  retain_until: string | null;
+  removed_at: string | null;
+  freshness: "retained" | "expired" | "deleted" | "ledger_record";
+  connection_status: "active" | "expired" | "revoked" | null;
+  provenance: string;
+  confidence_band: "supported" | "review" | "abstain" | null;
+  parser_confidence: string | null;
+  amount_basis: "source_field" | "sum_of_components" | "ledger_fields" | null;
+  amounts: {
+    amount: string;
+    currency: string;
+    gross_amount: string | null;
+    incentive_amount: string | null;
+    tip_amount: string | null;
+    deduction_amount: string | null;
+    expected_payout: string | null;
+  } | null;
+  current: boolean;
+}
+
+export interface LedgerDetail {
+  transaction: CanonicalTransaction;
+  original_mode: CanonicalTransaction["mode"];
+  evidence: LedgerEvidenceTrace[];
+  audit: {
+    action: string;
+    actor: "worker" | "system";
+    at: string;
+    evidence_id: string | null;
+    previous_id: string | null;
+    transaction_id: string | null;
+    classification: string | null;
+  }[];
+  correction: {
+    candidate_id: string;
+    revision: number;
+    classifications: (CorrectionLabel | "original")[];
+  } | null;
+}
+
+export type ActivityMetric = "earned_income" | "received_cash" | "work_costs" | "net_work_earnings" |
+  "personal_spending" | "remaining_recorded_cash";
+
+export type SettlementStatus = "pending" | "partially_received" | "matched" | "adjusted" |
+  "overdue" | "disputed" | "reversed" | "overpaid";
+
+export interface SettlementPayment {
+  transaction_id: string;
+  amount: string;
+  posted_at: string;
+}
+
+export interface SettlementRecord {
+  id: string;
+  earning_id: string;
+  source_name: string;
+  expected_candidate_id: string | null;
+  adjustment_candidate_id: string | null;
+  original_due_date: string;
+  due_date: string;
+  original_expected: string;
+  expected: string;
+  received: string;
+  reversed_amount: string;
+  net_received: string;
+  difference: string;
+  status: SettlementStatus;
+  as_of_date: string;
+  days_past_due: number;
+  receipts: SettlementPayment[];
+  reversals: SettlementPayment[];
+  components: { component: "deductions" | "incentives"; expected: string; revised: string; difference: string }[];
+  history: { action: string; at: string; reason: string | null; amount: string | null; due_date: string | null }[];
+  version: number;
+  grievance_id: string | null;
+}
+
+export interface SettlementOption {
+  earning_id: string;
+  source_name: string;
+  earned_date: string;
+  due_date: string | null;
+  expected_amount: string;
+  based_on_statement: boolean;
+}
+
+export interface SettlementStatement {
+  candidate_id: string;
+  observed_at: string;
+  due_date: string | null;
+  expected_amount: string;
+}
+
+export interface SettlementDraft {
+  settlement_id: string;
+  snapshot: string;
+  subject: string;
+  description: string;
+  next_authorized_contact: string;
+  earning_id: string;
+  receipt_ids: string[];
+  reversal_ids: string[];
+}
+
+export type SettlementUpdate =
+  | { action: "receipt" | "reversal"; version: number; transaction_id: string; amount: string }
+  | { action: "adjust"; version: number; due_date: string; expected_amount: string;
+      reason: "platform_update" | "entry_correction" | "confirmed_cancellation"; statement_candidate_id?: string };
+
+export type IncentiveContext = "unknown" | "standard" | "time_limited" | "target_based" | "other";
+
+export interface WorkEntry {
+  id: string;
+  economic_type: "earning" | "expense";
+  amount: string;
+  category: string | null;
+  status: "posted" | "voided";
+}
+
+export interface WorkSessionInput {
+  source_id: string;
+  work_date: string;
+  started_at: string | null;
+  ended_at: string | null;
+  distance_km: string | null;
+  costs_reviewed: boolean;
+  incentive_context: IncentiveContext;
+  confirmed: true;
+  earning_ids: string[];
+  expense_ids: string[];
+}
+
+export interface WorkSession extends Omit<WorkSessionInput, "confirmed" | "earning_ids" | "expense_ids"> {
+  id: string;
+  entries: WorkEntry[];
+  version: number;
+  voided_at: string | null;
+}
+
+export interface ProfitabilitySample {
+  gross_earned: string | null;
+  incentives: string | null;
+  platform_deductions: string | null;
+  assigned_operating_costs: string | null;
+  net_after_assigned_costs: string | null;
+  sessions: number;
+  dates: number;
+  sessions_with_earnings: number;
+  sessions_with_hours: number;
+  sessions_with_distance: number;
+  sessions_with_reviewed_costs: number;
+  recorded_hours: string | null;
+  recorded_distance_km: string | null;
+  net_per_hour: string | null;
+  net_per_km: string | null;
+  minimum_session_net_per_hour: string | null;
+  maximum_session_net_per_hour: string | null;
+  incentive_contexts: IncentiveContext[];
+  payout_delay_samples: number;
+  median_days_after_due: string | null;
+}
+
+export interface PlatformProfitability {
+  source_id: string;
+  source_name: string;
+  unassigned_gross: string;
+  unassigned_earnings: number;
+  activity: ProfitabilitySample;
+}
+
+export type OpportunityView = "history" | "simulation";
+export type OfferFreshness = "current" | "expired" | "not_yet_current";
+export type OfferReason = "expired" | "not_yet_current" | "conditions_unsafe" | "conditions_unknown" |
+  "switching_restricted" | "switching_unknown" | "gross_unknown" | "work_costs_unknown" |
+  "switching_cost_unknown" | "work_time_unknown" | "waiting_time_unknown" | "switching_time_unknown" |
+  "conditional_incentive_excluded" | "ineligible_incentive_excluded" | "guaranteed_incentive_unknown";
+
+export interface OpportunityOffer {
+  source: { id: string; label: string; kind: "simulated" | "authorized_offer" };
+  terms: {
+    id: string;
+    title: string;
+    listed_at: string;
+    expires_at: string;
+    currency: "INR";
+    base_gross: string | null;
+    incentive: { amount: string | null; eligibility: "guaranteed" | "conditional" | "not_eligible" } | null;
+    work_cost: string | null;
+    switching_cost: string | null;
+    work_minutes: number | null;
+    waiting_minutes: number | null;
+    switching_minutes: number | null;
+    switching: "eligible" | "restricted" | "unknown";
+    conditions: "ordinary" | "hazardous" | "unsafe_speed" | "excessive_hours" | "unknown";
+  };
+  freshness: OfferFreshness;
+  projection: {
+    basis: "stated_pay" | "known_pay_only";
+    gross: string | null;
+    total_minutes: number | null;
+    net: string | null;
+    net_per_hour: string | null;
+    reasons: OfferReason[];
+  };
+}
+
+export interface OpportunityFeed {
+  as_of: string;
+  view: OpportunityView;
+  authorized_offers_available: boolean;
+  simulation_available: boolean;
+  fallback: "simulation_unavailable" | null;
+  offers: OpportunityOffer[];
+  history: (ActivityPeriod & {
+    currency: "INR";
+    kind: "historical_recorded";
+    unallocated_operating_costs: string;
+    platforms: PlatformProfitability[];
+  }) | null;
+}
+
+export interface ProfitabilityReport extends ActivityPeriod {
+  timezone: "Asia/Kolkata";
+  currency: "INR";
+  unallocated_operating_costs: string;
+  unallocated_cost_records: number;
+  platforms: PlatformProfitability[];
+  comparison: {
+    sample: "insufficient" | "matched_observations";
+    matched_dates: number;
+    windows: {
+      work_date: string;
+      time_band: string;
+      incentive_context: IncentiveContext;
+      recorded_incentives: boolean;
+    }[];
+    platforms: PlatformProfitability[];
+  } | null;
+}
+
+export interface ActivityPeriod {
+  start_date: string;
+  end_date: string;
+}
+
+export interface ActivityFilter extends ActivityPeriod {
+  metric: ActivityMetric;
+}
+
+export interface ActivityValue {
+  amount: string | null;
+  coverage: "recorded_only" | "unknown";
+}
+
+export type RecordedActivity = ActivityPeriod & Record<ActivityMetric, ActivityValue> & {
+  timezone: "Asia/Kolkata";
+  currency: string;
+  base_earnings: string | null;
+  incentives: string | null;
+  tips: string | null;
+  recorded_platform_deductions: string | null;
+  recorded_work_expenses: string | null;
+  cash_adjustments: string | null;
+  missing_inputs: ("earned_income" | "receipts" | "work_expenses" | "personal_expenses" | "cash_inflows" | "cash_outflows")[];
+};
+
+export interface ActivityEntry {
+  transaction_id: string;
+  date: string;
+  economic_type: string;
+  category: string | null;
+  contribution: string;
+}
+
+export interface LedgerPage {
+  limit?: number;
+  offset?: number;
+}
+
+export interface TransactionQuery extends LedgerPage {
+  economic_type?: EconomicType;
+  start_date?: string;
+  end_date?: string;
+  category?: string;
+  provenance?: LedgerProvenance;
+  status?: CanonicalTransaction["status"];
+}
+
 export interface WorkerCategory {
   id: string;
   category: WorkCategory;
@@ -191,7 +665,7 @@ export interface SafeToSpendResponse {
 
 export interface CsvPreviewRow {
   row_number: number;
-  status: "ready" | "duplicate" | "invalid";
+  status: "ready" | "review" | "duplicate" | "invalid";
   reason: string | null;
   reference_id: string | null;
   gross_amount: string | null;
@@ -208,6 +682,7 @@ export interface CsvImportPreviewResponse {
   source_name: string;
   total_rows: number;
   ready_count: number;
+  review_count?: number;
   duplicate_count: number;
   invalid_count: number;
   total_ready_gross_income: string;
@@ -374,7 +849,34 @@ export interface ExtractedTransactionPreview {
   expense: ProposedExpenseEntry | null;
 }
 
+export type DocumentType = "receipt" | "earnings_screenshot" | "settlement";
+export interface DocumentFile {
+  fileUri: string;
+  fileName: string;
+  mimeType: string;
+  webFile?: Blob;
+  size?: number;
+}
+export interface DocumentExtractionRequest extends Partial<DocumentFile> {
+  documentType: DocumentType;
+  documentText?: string;
+  allowExternalProcessing?: boolean;
+}
+export interface SettlementDetails {
+  bonus_amount: string;
+  expected_payout: string | null;
+  expected_payout_at: string | null;
+}
+export interface DocumentFacts {
+  medium: "ocr" | "pdf" | "pasted";
+  merchant: string | null;
+}
+
 export interface DocumentExtractionResponse {
+  facts?: DocumentFacts;
+  settlement?: Record<"base_earnings" | "incentives" | "bonuses" | "tips" | "deductions"
+    | "expected_payout" | "expected_payout_at", string | null> | null;
+  document_id: string | null;
   document_type: string;
   extraction_provider: string;
   requires_review: boolean;
@@ -508,6 +1010,49 @@ export interface ConsentRecord {
   revoked_at: string | null;
 }
 
+export interface SelectedSms {
+  kind: "sms";
+  fingerprint: string;
+  date: string;
+  amount: string;
+  direction: "credit" | "debit";
+  economic_type: "earning" | "expense" | "transfer" | "payout_receipt";
+  category?: "Fuel" | "Vehicle maintenance" | "Food / Groceries" | "Other Expense";
+  source_id?: string;
+}
+
+export type InboxSelection =
+  | SelectedSms
+  | { kind: "message"; text: string; source_id: string }
+  | { kind: "csv"; csv_content: string; source_id: string }
+  | { kind: "document"; document_id: string; occurred_at: string; amount: string;
+      facts?: DocumentFacts;
+      confidence?: string;
+      source_id?: string; tip_amount?: string; incentive_amount?: string; deduction_amount?: string;
+      category?: string; expense_type?: ExpenseType; settlement?: SettlementDetails };
+
+export interface IngestionJob {
+  schema_version: 1;
+  id: string;
+  connection_id: string;
+  kind: Exclude<InboxSelection["kind"], "sms"> | "sync";
+  status: "queued" | "running" | "retry" | "succeeded" | "dead_letter" | "cancelled";
+  attempts: number;
+  available_at: string;
+  processed: number;
+  error_category: string | null;
+  created_at: string;
+  finished_at: string | null;
+}
+
+export interface ConnectionHealth {
+  connection_id: string;
+  status: "ready" | "expired" | "revoked" | "unavailable";
+  last_synced_at: string | null;
+  has_more: boolean;
+  revocation_pending: boolean;
+}
+
 export interface AuditEvent {
   id: string;
   worker_id: string;
@@ -544,6 +1089,9 @@ export interface PayoutStatusResponse {
 }
 
 export interface GrievanceTicket {
+  settlement_id?: string | null;
+  next_authorized_contact?: string | null;
+  settlement_evidence?: { earning_id: string; receipt_ids: string[]; reversal_ids: string[] } | null;
   ticket_id: string;
   worker_id: string;
   category: string;

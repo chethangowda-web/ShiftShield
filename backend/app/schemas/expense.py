@@ -4,7 +4,7 @@ from datetime import datetime
 from decimal import Decimal
 import uuid
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.schemas.common import CurrencyCode, DataProvenance, ExpenseSource, ExpenseType, PositiveMoney
 
@@ -18,6 +18,13 @@ class ExpenseCreate(BaseModel):
     source: ExpenseSource = ExpenseSource.MANUAL
     data_provenance: DataProvenance = DataProvenance.MANUAL
     description: str | None = Field(default=None, max_length=255)
+
+    @field_validator("data_provenance")
+    @classmethod
+    def forbid_partner_claim(cls, value):
+        if value == DataProvenance.PARTNER_VERIFIED:
+            raise ValueError("Partner verification requires authorized source evidence")
+        return value
 
 
 class ExpenseOut(BaseModel):

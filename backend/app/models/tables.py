@@ -6,6 +6,7 @@ import uuid
 
 from sqlalchemy import (
     Boolean,
+    BigInteger,
     Date,
     DateTime,
     ForeignKey,
@@ -17,7 +18,6 @@ from sqlalchemy import (
     UniqueConstraint,
     Uuid,
 )
-from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.types import JSON
 
@@ -31,17 +31,19 @@ def utcnow() -> datetime:
 
 MoneyNumeric = Numeric(14, 2)
 PercentNumeric = Numeric(7, 2)
-JsonType = JSON().with_variant(JSONB(), "postgresql")
+# Match the JSON columns created by revision 0001 on both supported databases.
+JsonType = JSON()
 
 
 class Worker(Base):
     """Registered or synthetic gig-worker profile."""
 
     __tablename__ = "workers"
+    __table_args__ = (Index("ix_workers_external_auth_id", "external_auth_id"),)
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     name: Mapped[str | None] = mapped_column(String(120), nullable=True)
-    external_auth_id: Mapped[str] = mapped_column(String(120), unique=True, index=True)
+    external_auth_id: Mapped[str] = mapped_column(String(120), unique=True)
     preferred_language: Mapped[str] = mapped_column(String(32), default="en")
     is_synthetic: Mapped[bool] = mapped_column(Boolean, default=False)
     shock_drop_threshold_pct: Mapped[Decimal] = mapped_column(
@@ -69,6 +71,34 @@ class Worker(Base):
     savings_goals: Mapped[list["SavingsGoal"]] = relationship(
         back_populates="worker", cascade="all, delete-orphan"
     )
+
+
+class WorkerIdentity(Base):
+    """Provider binding kept distinct from legacy self-declared external IDs."""
+
+    __tablename__ = "worker_identities"
+
+    issuer: Mapped[str] = mapped_column(String(264), primary_key=True)
+    subject: Mapped[str] = mapped_column(String(255), primary_key=True)
+    worker_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("workers.id", ondelete="CASCADE"), unique=True
+    )
+
+
+class WorkerSession(Base):
+    """Server-side session lifetime and revocation, using Unix seconds."""
+
+    __tablename__ = "worker_sessions"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    worker_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("workers.id", ondelete="CASCADE"), index=True
+    )
+    issued_at: Mapped[int] = mapped_column(BigInteger)
+    expires_at: Mapped[int] = mapped_column(BigInteger)
+    revoked_at: Mapped[int | None] = mapped_column(BigInteger)
+    provider_digest: Mapped[str | None] = mapped_column(String(64), unique=True)
+    retain_until: Mapped[int] = mapped_column(BigInteger, index=True)
 
 
 class WorkerCategory(Base):

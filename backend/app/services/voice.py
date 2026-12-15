@@ -81,12 +81,12 @@ def transcribe_audio_bytes(
                     },
                 )
                 if resp.status_code >= 400:
-                    raise VoiceConfigError(f"Sarvam STT error ({resp.status_code}): {resp.text}")
+                    raise VoiceConfigError("Speech provider rejected the request")
                 body = resp.json()
         except VoiceConfigError:
             raise
         except Exception as exc:
-            raise VoiceConfigError(f"Sarvam STT request failed: {exc}") from exc
+            raise VoiceConfigError("Speech provider unavailable") from exc
 
         transcript = str(body.get("transcript") or "").strip()
         if not transcript:
@@ -111,7 +111,7 @@ def transcribe_audio_bytes(
                 resp.raise_for_status()
                 body = resp.json()
         except Exception as exc:
-            raise VoiceConfigError(f"OpenAI Whisper STT request failed: {exc}") from exc
+            raise VoiceConfigError("Speech provider unavailable") from exc
 
         transcript = str(body.get("text") or "").strip()
         if not transcript:

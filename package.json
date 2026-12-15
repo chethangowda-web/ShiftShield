@@ -1,0 +1,26 @@
+{
+  "name": "paytm-ai-hackathon",
+  "version": "1.0.0",
+  "description": "",
+  "directories": {
+    "test": "tests"
+  },
+  "scripts": {
+    "test": ".venv\\Scripts\\python.exe -m pytest -q",
+    "start": "powershell -NoProfile -File ./start.ps1",
+    "build": "npm --prefix mobile run build",
+    "db": "node db.mjs",
+    "android": "npm --prefix mobile run android",
+    "e2e": "npm --prefix mobile test",
+    "rehearse": "npm --prefix mobile test -- --rehearse"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "@tesseract.js-data/eng": "^1.0.0",
+    "embedded-postgres": "^17.12.0-beta.19",
+    "tesseract.js": "^7.0.0"
+  }
+}

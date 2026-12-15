@@ -13,6 +13,7 @@ from app.models.tables import Expense, Worker
 from app.schemas.common import ExpenseType
 from app.schemas.expense import ExpenseCreate, ExpenseOut
 from app.services.audit import record_audit_event
+from app.services.ledger import IdempotencyKey, claim_operation, post_records, replay_record, void_record
 
 router = APIRouter(prefix="/expenses", tags=["expenses"])
 
@@ -42,10 +43,14 @@ def list_expenses(
 @router.post("", response_model=ExpenseOut, status_code=status.HTTP_201_CREATED)
 def create_expense(
     payload: ExpenseCreate,
+    idempotency_key: IdempotencyKey = None,
     current_worker: Worker = Depends(get_current_worker),
     db: Session = Depends(get_db),
 ) -> ExpenseOut:
     """Record a work-related, household, obligation, or other expense."""
+    operation = claim_operation(db, current_worker.id, idempotency_key, payload)
+    if operation and operation.result:
+        return ExpenseOut.model_validate(replay_record(db, operation, Expense))
     expense = Expense(
         worker_id=current_worker.id,
         category=payload.category.strip(),
@@ -57,8 +62,9 @@ def create_expense(
         data_provenance=payload.data_provenance.value,
         description=payload.description,
     )
-    db.add(expense)
-    db.flush()
+    post_records(db, current_worker, [expense])
+    if operation:
+        operation.result = {"id": str(expense.id)}
 
     record_audit_event(
         db,
@@ -111,5 +117,5 @@ def delete_expense(
         resource_type="expense",
         resource_id=str(expense.id),
     )
-    db.delete(expense)
+    void_record(db, expense)
     db.commit()

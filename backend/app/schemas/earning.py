@@ -30,11 +30,9 @@ class EarningCreate(BaseModel):
 
     @model_validator(mode="after")
     def validate_provenance_consistency(self) -> "EarningCreate":
-        if (
-            self.data_provenance == DataProvenance.MANUAL
-            and self.verification_status == VerificationStatus.PARTNER_VERIFIED
-        ):
-            raise ValueError("Manually entered records must not be marked partner_verified")
+        if (self.verification_status == VerificationStatus.PARTNER_VERIFIED
+                or self.data_provenance == DataProvenance.PARTNER_VERIFIED):
+            raise ValueError("Partner verification requires authorized source evidence")
         if self.gross_amount + self.incentive_amount + self.tip_amount <= Decimal("0.00"):
             raise ValueError("At least one of gross_amount, incentive_amount, or tip_amount must be > 0")
         return self
